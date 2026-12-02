@@ -289,7 +289,7 @@ function fallbackCopy(text) {
 async function copyAndPulse(button, text, label = 'Copied') {
   const ok = await copyText(text);
   if (!ok) {
-    showAlert('Could not copy automatically. Select the text and copy it manually.', { tone: 'info', autoHideMs: 4000 });
+    showAlert('Copy failed. Select the text and copy manually.', { tone: 'info', autoHideMs: 4000 });
     return false;
   }
   const original = button.textContent;
@@ -620,7 +620,7 @@ function makeSenderHandlers(room) {
         hideAlert('signaling');
       } else if (status === 'offline') {
         setSignal(dom.senderSignal, 'warn', 'Signaling offline');
-        showAlert('Signaling server disconnected. Existing transfers can continue.', {
+        showAlert('Signaling offline. Existing transfers continue.', {
           tone: 'warning',
           key: 'signaling',
         });
@@ -632,10 +632,11 @@ function makeSenderHandlers(room) {
       if (state.room !== room) return;
       state.relayStatus = status;
       if (status.error) {
-        showAlert(`Relay unavailable: ${status.error} Direct connections may fail on restrictive networks.`, {
+        console.warn('TURN relay unavailable:', status.error);
+        showAlert('Relay unavailable. Direct connections may fail.', {
           tone: 'warning',
           key: 'turn',
-          autoHideMs: 9000,
+          autoHideMs: 7000,
         });
       }
     },
@@ -685,10 +686,8 @@ function makeSenderHandlers(room) {
       if (state.room !== room) return;
       renderSender();
       showAlert(
-        locked
-          ? 'Room locked. New receivers cannot join until you unlock it.'
-          : 'Room unlocked. New receivers can join again.',
-        { tone: locked ? 'warning' : 'ok', autoHideMs: 4000, key: 'room-lock' },
+        locked ? 'Room locked.' : 'Room unlocked.',
+        { tone: locked ? 'warning' : 'ok', autoHideMs: 3200, key: 'room-lock' },
       );
       announce(locked ? 'Room locked.' : 'Room unlocked.');
     },
@@ -946,7 +945,7 @@ async function removePackage(packageInfo) {
       ['queued', 'offering', 'transferring', 'confirming', 'interrupted'].includes(job.status),
   );
   if (active) {
-    showAlert('Cancel or finish this package\'s transfers before removing it.', { tone: 'warning' });
+    showAlert('Finish or cancel this package\'s transfers first.', { tone: 'warning' });
     return;
   }
   state.packages = state.packages.filter((item) => item.id !== packageInfo.id);
@@ -1531,9 +1530,9 @@ function saveReceiverName(event) {
   dom.receiverRoomNameInput.value = name;
   dom.receiverName.value = name;
   closeNameEditor({ returnFocus: true });
-  showAlert(`Your name is now “${name}”. The sender can see it.`, {
+  showAlert('Name updated.', {
     tone: 'ok',
-    autoHideMs: 3500,
+    autoHideMs: 2500,
     key: 'name',
   });
   announce(`Your name is now ${name}.`);
@@ -1548,17 +1547,18 @@ function makeReceiverHandlers(getLink) {
         hideAlert('signaling');
       } else if (status === 'offline') {
         setSignal(dom.receiverSignal, 'warn', 'Signaling offline');
-        showAlert('Signaling server disconnected. Reconnecting…', { tone: 'warning', key: 'signaling' });
+        showAlert('Signaling offline. Reconnecting…', { tone: 'warning', key: 'signaling' });
       }
     },
     onRelayStatus(status) {
       if (state.link !== getLink()) return;
       state.relayStatus = status;
       if (status.error) {
-        showAlert(`Relay unavailable: ${status.error} Direct connections may fail on restrictive networks.`, {
+        console.warn('TURN relay unavailable:', status.error);
+        showAlert('Relay unavailable. Direct connections may fail.', {
           tone: 'warning',
           key: 'turn',
-          autoHideMs: 9000,
+          autoHideMs: 7000,
         });
       }
     },
@@ -1609,9 +1609,9 @@ function makeReceiverHandlers(getLink) {
         setBadge(dom.receiverRoomStatus, 'Resuming', 'accent');
       }
       if (message.locked) {
-        showAlert('This room is locked. The sender must unlock it before new receivers can join.', {
+        showAlert('This room is locked.', {
           tone: 'warning',
-          autoHideMs: 5000,
+          autoHideMs: 4000,
           key: 'room-lock',
         });
       }
@@ -1628,11 +1628,11 @@ function makeReceiverHandlers(getLink) {
       if (state.link !== getLink()) return;
       updateReceiverLock(locked);
       const text = message || (locked
-        ? 'The sender locked the room. New receivers cannot join until it is unlocked.'
-        : 'The sender unlocked the room. New receivers can join again.');
+        ? 'The sender locked the room.'
+        : 'The sender unlocked the room.');
       showAlert(text, {
         tone: locked ? 'warning' : 'ok',
-        autoHideMs: 5000,
+        autoHideMs: 3200,
         key: 'room-lock',
       });
       announce(locked ? 'Room locked by the sender.' : 'Room unlocked by the sender.');
@@ -1822,7 +1822,7 @@ async function acceptOffer(mode) {
       ? capabilities.maxBytes
       : APP_CONFIG.memoryFallbackLimit;
   if (offer.size > max) {
-    showAlert('This package is too large for the selected save mode.', { tone: 'error' });
+    showAlert('Too large for this save mode.', { tone: 'error' });
     return;
   }
 
@@ -2041,7 +2041,7 @@ async function handleReceiveDone(result, offer, mode) {
   } else if (mode === 'opfs') {
     dom.rtDownload.hidden = true;
     dom.rtHint.dataset.tone = 'warn';
-    dom.rtHint.textContent = 'The file was saved in browser storage but could not be opened for download. Try again or use a browser with file saving support.';
+    dom.rtHint.textContent = 'Saved in browser storage, but the download could not open. Try again.';
   } else {
     dom.rtDownload.hidden = true;
     dom.rtHint.textContent = 'Saved to your chosen location.';
@@ -2414,9 +2414,9 @@ function wireEvents() {
     if (!document.hidden) return;
     const active = state.jobs.some((job) => job.status === 'transferring');
     if (active || state.currentTransfer) {
-      showAlert('Keep this tab visible. Browsers throttle background tabs and can slow the transfer.', {
+      showAlert('Keep this tab visible during transfers.', {
         tone: 'warning',
-        autoHideMs: 6000,
+        autoHideMs: 5000,
       });
     }
   });
@@ -2451,17 +2451,17 @@ function init() {
   showView('landing');
 
   if (location.protocol === 'file:') {
-    showAlert('Open this page over HTTP or HTTPS. Browsers block WebRTC and folder ZIPs on file:// pages.', {
+    showAlert('Open over HTTP or HTTPS to use WebRTC.', {
       tone: 'error',
     });
   } else if (!globalThis.RTCPeerConnection || !globalThis.Peer) {
-    showAlert('This browser does not support WebRTC data channels or PeerJS failed to load.', {
+    showAlert('This browser does not support WebRTC.', {
       tone: 'error',
     });
   } else if (!canUseOpfs()) {
-    showAlert('This browser cannot build folder ZIPs because browser storage is unavailable. Single files still work.', {
+    showAlert('Folder ZIPs need storage. Single files still work.', {
       tone: 'warning',
-      autoHideMs: 7000,
+      autoHideMs: 6000,
     });
   }
 

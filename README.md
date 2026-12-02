@@ -320,6 +320,7 @@ These checks were run during v2 development in Chromium through the OpenCode bro
 | 33 | 375 px receiver room, name editor, lock alert, and offer panel: no horizontal overflow | Pass |
 | 34 | Lighthouse receiver view: Accessibility 100, Best Practices 100, SEO 100 | Pass |
 | 35 | Scrollbar visually hidden while wheel, touch, and keyboard scrolling still work | Pass |
+| 36 | Compact prompt design: sans-serif text, centered dismiss button, tone dot, 375 px wrap without overflow | Pass |
 
 Notes:
 

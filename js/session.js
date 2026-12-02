@@ -23,14 +23,14 @@ const PEER_ERROR_MESSAGES = {
   'browser-incompatible': 'This browser does not support WebRTC data channels.',
   'invalid-id': 'The room code is invalid. Please try again.',
   'unavailable-id': 'That room code is already in use. Please try again.',
-  'peer-unavailable': 'This room doesn\'t exist or has already closed. Check the code, or ask the sender to create a new room.',
-  network: 'Cannot reach the signaling server. Check your connection and try again.',
+  'peer-unavailable': 'Room not found or already closed. Check the code.',
+  network: 'Cannot reach the signaling server.',
   'server-error': 'The signaling server returned an error. Please try again.',
   'socket-error': 'The signaling connection failed. Please try again.',
   'socket-closed': 'The signaling connection closed. Please try again.',
   'ssl-unavailable': 'A secure connection to the signaling server could not be established.',
   webrtc: 'WebRTC negotiation failed. Please try again.',
-  'negotiation-failed': 'Could not establish a direct connection. This network may need a TURN relay. Configure TURN in js/config.js or try another network.',
+  'negotiation-failed': 'Could not connect. Try another network or a relay.',
   'connection-closed': 'The connection was closed.',
   disconnected: 'Disconnected from the signaling server.',
 };
@@ -349,7 +349,7 @@ export class SenderRoom {
       this._sendConnectionMessage(entry.conn, {
         v: PROTOCOL_VERSION,
         type: 'room-locked',
-        message: 'This room is locked by the sender. Ask them to unlock it, then try again.',
+        message: 'Room locked by the sender.',
       });
       setTimeout(() => this._closeEntry(entry, 'room-locked'), 150);
       return;
@@ -501,8 +501,8 @@ export class SenderRoom {
   setLocked(locked) {
     this.locked = Boolean(locked);
     const message = this.locked
-      ? 'The sender locked the room. New receivers cannot join until it is unlocked.'
-      : 'The sender unlocked the room. New receivers can join again.';
+      ? 'The sender locked the room.'
+      : 'The sender unlocked the room.';
     for (const receiver of this.receivers.values()) {
       if (receiver.status !== 'approved' || !receiver.conn) continue;
       this._sendConnectionMessage(receiver.conn, {
@@ -610,7 +610,7 @@ export class SenderRoom {
       this._sendConnectionMessage(receiver.conn, {
         v: PROTOCOL_VERSION,
         type: 'room-closed',
-        message: 'The sender closed this room. Ask them to create a new room.',
+        message: 'Room closed. Ask for a new room.',
       });
     }
     for (const entry of this.connections.values()) {
@@ -731,7 +731,7 @@ export class ReceiverLink {
     this._peerGoneStrikes += 1;
     if (this._peerGoneStrikes >= 2) {
       this._fatal(
-        'This room is closed or no longer exists. Ask the sender to create a new room.',
+        'Room closed or unavailable.',
         'room-closed',
       );
       return;
@@ -849,7 +849,7 @@ export class ReceiverLink {
         } catch {
           // ignore
         }
-        reject(new SessionError('timeout', 'Timed out connecting to the sender. This network may need a TURN relay.'));
+        reject(new SessionError('timeout', 'Timed out connecting. Try another network.'));
       }, APP_CONFIG.connectTimeoutMs);
       this._connectTimer = timer;
 
@@ -936,7 +936,7 @@ export class ReceiverLink {
         return;
       }
       if (message.type === 'room-locked') {
-        this._fatal(message.message || 'This room is locked by the sender. Ask them to unlock it, then try again.', 'room-locked');
+        this._fatal(message.message || 'Room locked by the sender.', 'room-locked');
         return;
       }
       if (message.type === 'room-full') {
@@ -944,7 +944,7 @@ export class ReceiverLink {
         return;
       }
       if (message.type === 'room-closed') {
-        this._fatal(message.message || 'The sender closed this room.', 'room-closed');
+        this._fatal(message.message || 'Room closed. Ask for a new room.', 'room-closed');
         return;
       }
       if (message.type === 'revoked') {
@@ -1038,7 +1038,7 @@ export class ReceiverLink {
       this._roomGoneTimer = null;
       if (this.destroyed || this.fatal || this.status === 'approved') return;
       this._fatal(
-        'This room is closed or no longer reachable. Ask the sender to create a new room.',
+        'Room closed or unreachable.',
         'room-closed',
       );
     }, APP_CONFIG.reconnectGraceMs);

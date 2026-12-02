@@ -847,38 +847,51 @@ h2 {
 /* ---------- alert ---------- */
 
 .alert {
+  --alert-tone: var(--danger);
+  --alert-halo: var(--danger-soft);
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
+  align-items: center;
+  gap: 11px;
   margin: 0 0 18px;
-  padding: 12px 14px;
+  padding: 10px 10px 10px 13px;
   border: 1px solid var(--line);
-  border-left: 3px solid var(--danger);
-  border-radius: 10px;
-  background: var(--danger-soft);
-  font-size: 0.84rem;
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+  color: var(--ink-soft);
+  font-family: var(--font-ui);
+  font-size: 0.82rem;
+  line-height: 1.45;
   animation: rise 180ms ease both;
 }
 
+.alert::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--alert-tone);
+  box-shadow: 0 0 0 3px var(--alert-halo);
+}
+
 .alert[data-tone="warning"] {
-  border-left-color: var(--warning);
-  background: var(--warning-soft);
+  --alert-tone: var(--warning);
+  --alert-halo: var(--warning-soft);
 }
 
 .alert[data-tone="info"] {
-  border-left-color: var(--accent-strong);
-  background: var(--accent-soft);
+  --alert-tone: var(--accent-strong);
+  --alert-halo: var(--accent-soft);
 }
 
 .alert[data-tone="ok"] {
-  border-left-color: var(--ok);
-  background: var(--ok-soft);
+  --alert-tone: var(--ok);
+  --alert-halo: var(--ok-soft);
 }
 
 .alert-message {
-  flex: 1 1 220px;
+  flex: 1 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -886,9 +899,16 @@ h2 {
 .alert-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex: 0 0 auto;
   margin-left: auto;
+}
+
+.alert .icon-btn {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  font-size: 17px;
 }
 
 /* ---------- sender ---------- */
@@ -2025,6 +2045,20 @@ h2 {
     border-radius: 15px;
   }
 
+  .alert {
+    gap: 8px;
+    margin-bottom: 12px;
+    padding: 9px 8px 9px 11px;
+    border-radius: 11px;
+    font-size: 0.78rem;
+  }
+
+  .alert .icon-btn {
+    width: 26px;
+    height: 26px;
+    font-size: 16px;
+  }
+
   .dropzone {
     align-items: flex-start;
     gap: 13px;
@@ -2095,11 +2129,6 @@ h2 {
   .receiver-row,
   .pending-row {
     gap: 7px;
-  }
-
-  .alert-actions {
-    width: 100%;
-    justify-content: flex-end;
   }
 
   .name-editor-row .btn {
