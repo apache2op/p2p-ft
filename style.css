@@ -82,8 +82,8 @@ html {
 }
 
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -91,7 +91,7 @@ html {
 }
 
 ::-webkit-scrollbar-thumb {
-  min-height: 36px;
+  min-height: 30px;
   border: 1px solid transparent;
   border-radius: 999px;
   background: var(--scrollbar-thumb);
