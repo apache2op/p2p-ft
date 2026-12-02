@@ -102,7 +102,8 @@ Resume works while both pages remain open. A page reload loses the in-memory job
 
 - **Rename** — an approved receiver can open **Edit name**, change the display name, and save. The receiver sends a `rename` control message; the sender updates the name in place and announces the change to assistive technology.
 - **Lock / unlock** — the sender broadcasts `room-lock-state` to approved receivers. Both sides show a themed, auto-dismissing prompt, and the receiver room banner keeps a **Locked** badge while the room is locked.
-- **Room closed** — leaving the sender room sends `room-closed` before the data channels close, so receivers get an immediate message. Receivers also send heartbeats; if the sender vanishes, a bounded grace period ends in "This room is closed or no longer reachable" instead of infinite reconnecting.
+- **Receiver list cleanup** - an approved receiver that clicks Leave sends a `leave` control message and is removed from the sender list immediately. The sender also pings each receiver; if a tab disappears without leaving, it is marked **Reconnecting…**, then removed after the disconnect TTL if it never returns.
+- **Room closed** - leaving the sender room sends `room-closed` before the data channels close, so receivers get an immediate message. Receivers also send heartbeats; if the sender vanishes, a bounded grace period ends in "Room closed or unreachable" instead of infinite reconnecting.
 
 ### Backpressure
 
@@ -201,6 +202,8 @@ Edit `js/config.js`:
 | `reconnectMaxAttempts` | `8` | Receiver reconnect attempts. |
 | `reconnectGraceMs` | `12 s` | How long a dropped receiver waits for the sender before reporting the room closed. |
 | `heartbeatIntervalMs` / `heartbeatTimeoutMs` | `4 s` / `12 s` | Receiver pings and dead-sender detection. |
+| `senderHeartbeatTimeoutMs` | `15 s` | How long the sender waits for a receiver response before marking it disconnected. |
+| `receiverDisconnectTtlMs` | `30 s` | How long a disconnected receiver stays in the sender list before removal. |
 | `peer` | `{ debug: 0 }` | PeerJS options. Leave host/port/path unset for PeerJS cloud. |
 | `turn.credentialsUrl` | `./turn-credentials.json` | TURN credential endpoint generated at deploy time. |
 | `turn.iceServers` | `[]` | Static RTCIceServer array from any TURN provider. |
@@ -321,6 +324,8 @@ These checks were run during v2 development in Chromium through the OpenCode bro
 | 34 | Lighthouse receiver view: Accessibility 100, Best Practices 100, SEO 100 | Pass |
 | 35 | Scrollbar visually hidden while wheel, touch, and keyboard scrolling still work | Pass |
 | 36 | Compact prompt design: sans-serif text, centered dismiss button, tone dot, 375 px wrap without overflow | Pass |
+| 37 | Receiver clicks Leave: removed from sender list immediately | Pass (24 ms) |
+| 38 | Receiver tab closes abruptly: marked reconnecting, then removed after TTL | Pass (detected ~18 s, removed ~43 s) |
 
 Notes:
 

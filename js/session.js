@@ -106,6 +106,7 @@ export class SenderRoom {
     this.relayStatus = null;
     this._signalingTimer = null;
     this._signalingAttempts = 0;
+    this._watchdogTimer = null;
   }
 
   async start() {
@@ -115,6 +116,7 @@ export class SenderRoom {
     this.peerOptions = buildPeerOptions(relay.iceServers);
     this.handlers.onRelayStatus?.(relay);
     await this._createPeer();
+    this._startReceiverWatchdog();
     return this;
   }
 
@@ -223,6 +225,27 @@ export class SenderRoom {
     }, delay);
   }
 
+  _startReceiverWatchdog() {
+    if (this._watchdogTimer) return;
+    this._watchdogTimer = setInterval(() => {
+      if (this.destroyed) return;
+      const now = Date.now();
+      for (const receiver of this.receivers.values()) {
+        if (receiver.status !== 'approved' || receiver.dc?.readyState !== 'open') continue;
+        if (receiver.lastSeenAt && now - receiver.lastSeenAt > APP_CONFIG.senderHeartbeatTimeoutMs) {
+          const entry = this.connections.get(receiver.connId);
+          if (entry) this._closeEntry(entry, 'heartbeat-timeout');
+          continue;
+        }
+        this._sendConnectionMessage(receiver.conn, {
+          v: PROTOCOL_VERSION,
+          type: 'ping',
+          t: now,
+        });
+      }
+    }, APP_CONFIG.heartbeatIntervalMs);
+  }
+
   _handleIncomingConnection(conn) {
     if (this.destroyed) {
       try {
@@ -282,6 +305,8 @@ export class SenderRoom {
       if (typeof data !== 'string') return;
       const message = parseControl(data);
       if (!message) return;
+      const receiver = entry.token ? this.receivers.get(entry.token) : null;
+      if (receiver?.status === 'approved') receiver.lastSeenAt = Date.now();
       if (message.type === 'hello') {
         void this._handleHello(entry, message);
         return;
@@ -293,6 +318,11 @@ export class SenderRoom {
             type: 'pong',
             t: message.t,
           });
+          return;
+        }
+        if (message.type === 'pong') return;
+        if (message.type === 'leave') {
+          this._handleLeave(entry);
           return;
         }
         if (message.type === 'rename') {
@@ -366,6 +396,7 @@ export class SenderRoom {
     }
 
     if (existing) {
+      this._clearReceiverRemoval(existing);
       if (existing.conn && existing.conn !== entry.conn) {
         try {
           existing.conn.close();
@@ -381,6 +412,7 @@ export class SenderRoom {
       existing.authenticated = existing.authenticated || authenticated;
       existing.status = wasApproved || authenticated ? 'approved' : 'pending';
       existing.lastResume = resume;
+      existing.lastSeenAt = Date.now();
     } else {
       const receiver = {
         token,
@@ -393,6 +425,7 @@ export class SenderRoom {
         status: authenticated ? 'approved' : 'pending',
         blocked: false,
         joinedAt: Date.now(),
+        lastSeenAt: Date.now(),
         lastResume: resume,
       };
       this.receivers.set(token, receiver);
@@ -408,6 +441,23 @@ export class SenderRoom {
 
     this._sendApproved(receiver, resume);
     this.handlers.onReceiverApproved?.(this._snapshot(receiver), resume);
+  }
+
+  _handleLeave(entry) {
+    if (this.destroyed || entry.closed) return;
+    const receiver = this.receivers.get(entry.token);
+    if (!receiver) return;
+    const name = receiver.name;
+    this._clearReceiverRemoval(receiver);
+    this.receivers.delete(receiver.token);
+    this._closeEntry(entry, 'left');
+    this.handlers.onReceiverRemoved?.(receiver.token, `${name} left the room.`);
+  }
+
+  _clearReceiverRemoval(receiver) {
+    if (!receiver?.removeTimer) return;
+    clearTimeout(receiver.removeTimer);
+    receiver.removeTimer = null;
   }
 
   _handleRename(entry, message) {
@@ -452,6 +502,7 @@ export class SenderRoom {
     const receiver = this.receivers.get(token);
     if (!receiver || receiver.status !== 'pending') return;
     receiver.status = 'approved';
+    receiver.lastSeenAt = Date.now();
     this._sendApproved(receiver, receiver.lastResume);
     this.handlers.onReceiverApproved?.(this._snapshot(receiver), receiver.lastResume);
   }
@@ -459,6 +510,7 @@ export class SenderRoom {
   decline(token, reason = 'The sender declined the connection.') {
     const receiver = this.receivers.get(token);
     if (!receiver) return;
+    this._clearReceiverRemoval(receiver);
     receiver.blocked = true;
     this.blockedTokens.add(token);
     this._sendConnectionMessage(receiver.conn, {
@@ -480,6 +532,7 @@ export class SenderRoom {
   revoke(token, reason = 'The sender removed this receiver.') {
     const receiver = this.receivers.get(token);
     if (!receiver) return;
+    this._clearReceiverRemoval(receiver);
     receiver.blocked = true;
     this.blockedTokens.add(token);
     this._sendConnectionMessage(receiver.conn, {
@@ -568,6 +621,16 @@ export class SenderRoom {
     receiver.status = 'disconnected';
     receiver.conn = null;
     receiver.dc = null;
+    this._clearReceiverRemoval(receiver);
+    const timer = setTimeout(() => {
+      if (this.destroyed) return;
+      const current = this.receivers.get(receiver.token);
+      if (!current || current.status !== 'disconnected' || current.removeTimer !== timer) return;
+      current.removeTimer = null;
+      this.receivers.delete(current.token);
+      this.handlers.onReceiverRemoved?.(current.token, `${current.name} did not reconnect.`);
+    }, APP_CONFIG.receiverDisconnectTtlMs);
+    receiver.removeTimer = timer;
     this.handlers.onReceiverDisconnected?.(this._snapshot(receiver));
   }
 
@@ -605,7 +668,12 @@ export class SenderRoom {
       clearTimeout(this._signalingTimer);
       this._signalingTimer = null;
     }
+    if (this._watchdogTimer) {
+      clearInterval(this._watchdogTimer);
+      this._watchdogTimer = null;
+    }
     for (const receiver of this.receivers.values()) {
+      this._clearReceiverRemoval(receiver);
       if (!receiver.conn) continue;
       this._sendConnectionMessage(receiver.conn, {
         v: PROTOCOL_VERSION,
@@ -908,6 +976,14 @@ export class ReceiverLink {
         await this._sendHello(message.nonce);
         return;
       }
+      if (message.type === 'ping') {
+        try {
+          this.sendControl({ v: PROTOCOL_VERSION, type: 'pong', t: message.t });
+        } catch {
+          // The connection close path handles cleanup.
+        }
+        return;
+      }
       if (message.type === 'pong') {
         return;
       }
@@ -1142,6 +1218,25 @@ export class ReceiverLink {
       }
     }
     return next;
+  }
+
+  notifyLeave(reason = 'The receiver left the room.') {
+    if (this.destroyed || this.status !== 'approved' || this.dc?.readyState !== 'open') return;
+    try {
+      this.sendControl({ v: PROTOCOL_VERSION, type: 'leave', message: reason });
+    } catch {
+      // The sender will remove this receiver after the disconnect timeout.
+    }
+  }
+
+  async leave(reason = 'The receiver left the room.') {
+    if (this.destroyed) return;
+    this.notifyLeave(reason);
+    if (this.status === 'approved') {
+      // Let the leave message flush before the data channel closes.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    this.destroy();
   }
 
   reconnectNow() {

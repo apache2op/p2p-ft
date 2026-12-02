@@ -2225,9 +2225,11 @@ function requestSenderLeave() {
   resetSenderFlow();
 }
 
-function requestReceiverLeave() {
+async function requestReceiverLeave() {
   const active = Boolean(state.currentTransfer);
   if (active && !window.confirm('Cancel the current transfer and leave the room?')) return;
+  const link = state.link;
+  if (link) await link.leave('The receiver left the room.');
   resetReceiverFlow();
 }
 
@@ -2246,8 +2248,8 @@ function wireEvents() {
   });
 
   dom.btnSenderBack.addEventListener('click', requestSenderLeave);
-  dom.btnReceiverBack.addEventListener('click', requestReceiverLeave);
-  dom.btnReceiverLeave.addEventListener('click', requestReceiverLeave);
+  dom.btnReceiverBack.addEventListener('click', () => void requestReceiverLeave());
+  dom.btnReceiverLeave.addEventListener('click', () => void requestReceiverLeave());
 
   dom.btnCopyCode.addEventListener('click', () => {
     if (state.code) void copyAndPulse(dom.btnCopyCode, state.code);
@@ -2408,6 +2410,12 @@ function wireEvents() {
     if (!activeJobs && !state.currentTransfer) return;
     event.preventDefault();
     event.returnValue = '';
+  });
+
+  window.addEventListener('pagehide', () => {
+    if (state.role === 'receiver' && state.link) {
+      state.link.notifyLeave('The receiver left the room.');
+    }
   });
 
   document.addEventListener('visibilitychange', () => {

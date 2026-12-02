@@ -39,6 +39,8 @@ export const APP_CONFIG = {
   reconnectGraceMs: 12000,
   heartbeatIntervalMs: 4000,
   heartbeatTimeoutMs: 12000,
+  senderHeartbeatTimeoutMs: 15000,
+  receiverDisconnectTtlMs: 30000,
   resumeHoldMs: 5 * 60 * 1000,
 
   // OPFS
