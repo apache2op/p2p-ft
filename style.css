@@ -23,9 +23,6 @@
   --ok-soft: #e0efe4;
   --shadow: 0 14px 38px rgba(23, 23, 19, 0.08);
   --shadow-soft: 0 2px 0 rgba(23, 23, 19, 0.03);
-  --scrollbar-track: transparent;
-  --scrollbar-thumb: var(--accent);
-  --scrollbar-thumb-hover: var(--accent-strong);
   --radius: 18px;
   --radius-sm: 11px;
   --font-ui: "Avenir Next", "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -71,45 +68,17 @@
 html {
   min-height: 100%;
   scroll-behavior: smooth;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 
-/* Custom neon-green scrollbar that matches the cursor. Keep it visible. */
-@supports not selector(::-webkit-scrollbar) {
-  html {
-    scrollbar-width: thin;
-    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
-  }
-}
-
+/* Hide the scrollbar visually; wheel, touch, and keyboard scrolling still work. */
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-::-webkit-scrollbar-track {
-  background: var(--scrollbar-track);
-}
-
-::-webkit-scrollbar-thumb {
-  min-height: 30px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background: var(--scrollbar-thumb);
-  background-clip: padding-box;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: var(--scrollbar-thumb-hover);
-  background-clip: padding-box;
-}
-
-::-webkit-scrollbar-thumb:active {
-  background: var(--accent-strong);
-  background-clip: padding-box;
-}
-
-::-webkit-scrollbar-corner {
-  background: transparent;
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 body {
