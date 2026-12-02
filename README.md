@@ -153,13 +153,21 @@ npx serve .
 
 ## Deploy to GitHub Pages
 
-1. Push the `v2` branch (or merge it into your publishing branch).
-2. In GitHub: **Settings → Pages**.
-3. Choose **Deploy from a branch**.
-4. Select the branch and `/ (root)`.
-5. Open `https://<user>.github.io/<repo>/`.
+This project deploys with a GitHub Actions workflow so the Turnix API token can
+stay in repository secrets instead of being committed.
 
-All paths are relative. No base-path configuration is needed.
+1. Add a repository secret named `TURNIX_API_TOKEN` under **Settings → Secrets
+   and variables → Actions → New repository secret**. Paste the Turnix project
+   token there. Do not commit it to the repository.
+2. In **Settings → Pages → Build and deployment**, set **Source** to
+   **GitHub Actions**.
+3. Push to `main`, or open **Actions → Deploy P2P Drop → Run workflow**.
+
+The workflow builds `dist/`, generates a short-lived
+`turn-credentials.json` with Turnix, and deploys the result. It refreshes the
+credentials every 12 hours; the generated file is never committed.
+
+All app paths are relative. No base-path configuration is needed.
 
 ## Configuration
 
@@ -181,7 +189,7 @@ Edit `js/config.js`:
 | `completeTimeoutMs` | `120 s` | How long the sender waits for final confirmation. |
 | `reconnectMaxAttempts` | `8` | Receiver reconnect attempts. |
 | `peer` | `{ debug: 0 }` | PeerJS options. Leave host/port/path unset for PeerJS cloud. |
-| `turn.credentialsUrl` | empty | Credential-scoped TURN API URL (recommended; see below). |
+| `turn.credentialsUrl` | `./turn-credentials.json` | TURN credential endpoint generated at deploy time. |
 | `turn.iceServers` | `[]` | Static RTCIceServer array from any TURN provider. |
 | `turn.stunServers` | Google + Cloudflare | STUN servers added to every connection. |
 | `turn.fallbackIceServers` | PeerJS public TURN | Last-resort shared relay; often blocked. |
@@ -190,37 +198,33 @@ Edit `js/config.js`:
 
 Direct WebRTC works on friendly networks, but mobile carriers, hotel/campus Wi-Fi, symmetric NAT, and CGNAT often block peer-to-peer UDP. Those networks need a **TURN relay**. The shared PeerJS TURN server on port 3478 is frequently rate-limited or blocked and is only a best-effort fallback.
 
-Two free, no-credit-card options are supported:
+This repository uses **Turnix** (10 GB/month free, no credit card). The API token is read only by the GitHub Actions workflow from the `TURNIX_API_TOKEN` repository secret:
 
-**Option A — Cloudflare Realtime TURN (1 TB/month free, no card)**
+1. Create a free Turnix project and API token at <https://turnix.io>.
+2. Add the token as the `TURNIX_API_TOKEN` repository secret.
+3. Set GitHub Pages **Source** to **GitHub Actions**.
+4. Push to `main` or run the **Deploy P2P Drop** workflow.
 
-Cloudflare requires a tiny credential broker because the TURN key/API token must not be exposed. This repository includes a ready-to-deploy Worker at [`cloudflare/turn-worker.js`](cloudflare/turn-worker.js) and step-by-step instructions in [`cloudflare/README.md`](cloudflare/README.md).
+The workflow calls Turnix, writes a 24-hour `turn-credentials.json` into the
+deployed artifact, and redeploys every 12 hours. The generated TURN credential
+is public to app clients (as it must be) but expires, and the Turnix token is
+never exposed. The free plan has a 10 GB hard cap and no card.
 
-1. Create a free Cloudflare account (the free plan does not require a card).
-2. Create a Realtime TURN key and copy the **Turn Token ID** and **API Token**.
-3. Deploy the Worker and add the three environment variables.
-4. Put the Worker URL in `js/config.js`:
+For local development, generate the same file without committing it:
 
-```js
-turn: {
-  credentialsUrl: 'https://p2p-drop-turn.<your-subdomain>.workers.dev',
-  iceServers: [],
-  // ...
-},
+```sh
+TURNIX_API_TOKEN=<your-token> node scripts/fetch-turn-credentials.mjs turn-credentials.json
 ```
 
-**Option B — Turnix (10 GB/month free, no card)**
+`turn-credentials.json` and `dist/` are ignored by git.
 
-Turnix explicitly offers a free plan without a credit card. Create a project and a project API token, then deploy the same Worker with:
+**Alternative — Cloudflare/Turnix Worker.** If you prefer a Worker-hosted
+credential endpoint, see [`cloudflare/README.md`](cloudflare/README.md) and set
+`turn.credentialsUrl` to the Worker URL. The Worker is free on Cloudflare's
+no-card plan.
 
-- `TURN_PROVIDER` = `turnix`
-- `TURNIX_API_TOKEN` = your project token
-
-Point `turn.credentialsUrl` at the Worker URL. Keep the Turnix token server-side.
-
-**Option C — self-hosted coturn**
-
-Set `turn.iceServers` to your coturn URLs, including TLS/TCP on 443 for restrictive networks:
+**Alternative — self-hosted coturn.** Set `turn.iceServers` to your coturn
+URLs, including TLS/TCP on 443 for restrictive networks:
 
 ```js
 turn: {
@@ -240,9 +244,11 @@ turn: {
 },
 ```
 
-The old public `openrelayproject` credentials are no longer reliable. Do not use them for production. Metered's larger free tier now generally requires a card; Cloudflare or Turnix are the no-card paths.
+The old public `openrelayproject` credentials are no longer reliable. Do not use
+them for production. Metered's larger free tier now generally requires a card;
+Turnix and Cloudflare are the no-card paths.
 
-After adding a relay, test from two networks (for example, phone on mobile data and desktop on Wi-Fi). The receiver's error should no longer be “Could not establish a direct connection.” See [`cloudflare/README.md`](cloudflare/README.md) for the complete setup.
+After adding a relay, test from two networks (for example, phone on mobile data and desktop on Wi-Fi). The receiver's error should no longer be “Could not establish a direct connection.”
 
 ### Self-hosted PeerServer
 
@@ -288,6 +294,9 @@ These checks were run during v2 development in Chromium through the OpenCode bro
 | 20 | Lighthouse sender view: Accessibility 100, Best Practices 100, SEO 100 | Pass |
 | 21 | Public TURN audit: PeerJS shared TURN and retired Open Relay endpoints produced no relay candidates | Confirmed failure |
 | 22 | TURN credentials URL / static ICE configuration is loaded before PeerJS creation | Pass (mocked endpoint) |
+| 23 | Turnix credential relay: TURN allocation produced multiple relay ICE candidates | Pass (7 relay candidates, eu-central) |
+| 24 | GitHub Actions TURN deployment keeps `TURNIX_API_TOKEN` only in repository secrets | Pass (workflow only reads the secret) |
+| 25 | Forced relay end-to-end: 128 KB file through Turnix, direct candidates disabled | Pass (SHA-256 matched) |
 
 Notes:
 
@@ -301,6 +310,13 @@ Notes:
 ```
 index.html              # landing, sender room, receiver room, QR dialog
 style.css               # responsive editorial UI
+.github/workflows/
+  pages.yml             # build, fetch Turnix credentials, deploy Pages
+scripts/
+  fetch-turn-credentials.mjs  # generates short-lived TURN JSON at deploy time
+cloudflare/
+  turn-worker.js        # optional Worker-hosted TURN credential broker
+  README.md
 js/
   config.js             # limits, timeouts, PeerJS options
   utils.js              # codes, keys, HMAC, paths, formatting
