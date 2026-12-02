@@ -398,6 +398,7 @@ h2 {
   position: relative;
   justify-self: center;
   width: min(100%, 360px);
+  perspective: 1000px;
 }
 
 .art-card {
@@ -407,7 +408,29 @@ h2 {
   border-radius: 26px;
   background: var(--surface);
   box-shadow: var(--shadow);
-  transform: rotate(2deg);
+  transform: rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg));
+  transform-style: preserve-3d;
+  will-change: transform;
+  transition: transform 520ms cubic-bezier(0.22, 0.7, 0.2, 1), box-shadow 260ms ease;
+}
+
+.art-card.is-tilting {
+  box-shadow: 0 28px 70px rgba(23, 23, 19, 0.16);
+  transition: transform 90ms ease-out, box-shadow 260ms ease;
+}
+
+@media (prefers-color-scheme: dark) {
+  .art-card.is-tilting {
+    box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5);
+  }
+}
+
+.art-card .art-qr {
+  transform: translateZ(12px);
+}
+
+.art-card .art-sticker {
+  transform: translateZ(34px) rotate(-9deg);
 }
 
 .art-top,
@@ -502,8 +525,9 @@ h2 {
   line-height: 1.05;
   letter-spacing: 0.04em;
   text-align: center;
-  transform: rotate(-9deg);
+  transform: translateZ(34px) rotate(-9deg);
   box-shadow: 0 10px 20px rgba(23, 23, 19, 0.16);
+  transition: transform 520ms cubic-bezier(0.22, 0.7, 0.2, 1);
 }
 
 .landing-facts {
@@ -1767,9 +1791,106 @@ h2 {
   font-size: 0.7rem;
 }
 
+/* ---------- custom cursor ---------- */
+
+.cursor {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 10000;
+  width: 32px;
+  height: 32px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
+  will-change: transform;
+}
+
+.cursor.is-visible {
+  opacity: 1;
+}
+
+.cursor.is-hidden {
+  opacity: 0 !important;
+}
+
+.cursor-arrow {
+  display: block;
+  width: 32px;
+  height: 32px;
+  color: var(--accent);
+  transform-origin: 4.2px 2.5px;
+  transform: rotate(-8deg) scale(1);
+  transition: transform 190ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.28));
+}
+
+.cursor.is-expanded .cursor-arrow {
+  transform: rotate(-10deg) scale(1.16);
+}
+
+.cursor.is-card .cursor-arrow {
+  transform: rotate(-12deg) scale(1.38);
+}
+
+.cursor.is-pressed .cursor-arrow {
+  transform: rotate(-8deg) scale(0.84);
+}
+
+.cursor-trail {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: 0;
+  color: var(--accent);
+  transition: opacity 120ms ease;
+}
+
+.cursor-trail.is-visible {
+  opacity: 1;
+}
+
+.cursor-trail.is-hidden {
+  opacity: 0 !important;
+}
+
+.cursor-trail-streak {
+  filter: drop-shadow(0 0 1px rgba(23, 23, 19, 0.35));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  html.custom-cursor-enabled,
+  html.custom-cursor-enabled * {
+    cursor: none !important;
+  }
+
+  html.custom-cursor-enabled input,
+  html.custom-cursor-enabled textarea,
+  html.custom-cursor-enabled [contenteditable="true"] {
+    cursor: text !important;
+  }
+
+  html.custom-cursor-enabled select {
+    cursor: auto !important;
+  }
+
+  html.custom-cursor-enabled.cursor-suppressed,
+  html.custom-cursor-enabled.cursor-suppressed * {
+    cursor: auto !important;
+  }
+
+  html.custom-cursor-enabled.cursor-suppressed .cursor,
+  html.custom-cursor-enabled.cursor-suppressed .cursor-trail {
+    opacity: 0 !important;
+  }
+}
+
 /* ---------- responsive ---------- */
 
-@media (max-width: 980px) {
+@media (max-width: 840px) {
   .landing {
     grid-template-columns: 1fr;
     gap: 34px;

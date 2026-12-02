@@ -15,6 +15,7 @@ The app is plain HTML, CSS, and vanilla JavaScript. There is no build step and n
 - **5 GB packages** — stream to disk on Chromium desktop. The in-memory fallback is capped at 1 GB.
 - **Resume on reconnect** — if the data connection drops while both pages stay open, the sender resumes from the receiver's last durably written byte.
 - **QR invite links** — the room key lives in the URL fragment, so it is not sent to the hosting server.
+- **Landing interactions** — the room mockup and its “NO UPLOAD” sticker tilt together up to 10° in 3D, and a neon custom cursor with a tapered trailing streak expands over interactive elements.
 - **Responsive editorial UI** — light/dark themes, readable type, large touch targets, reduced-motion support.
 
 ## How it works
@@ -220,6 +221,9 @@ These checks were run during v2 development in Chromium through the OpenCode bro
 | 15 | Drag/drop file created a package | Pass |
 | 16 | 375 px responsive check: landing, sender, receiver, transfer panel; no horizontal overflow | Pass |
 | 17 | Lighthouse landing: Accessibility 100, Best Practices 100, SEO 100 | Pass |
+| 18 | Landing card (including the “NO UPLOAD” sticker): ±10° tilt follows pointer; returns flat on leave | Pass |
+| 19 | Custom cursor: expands over the card, leaves a tapered streak, hides over text inputs, restores native cursor in QR dialog | Pass |
+| 20 | Lighthouse sender view: Accessibility 100, Best Practices 100, SEO 100 | Pass |
 
 Notes:
 
@@ -236,6 +240,7 @@ style.css               # responsive editorial UI
 js/
   config.js             # limits, timeouts, PeerJS options
   utils.js              # codes, keys, HMAC, paths, formatting
+  effects.js            # landing 3D tilt and custom cursor
   zip.js                # drag/drop traversal, OPFS ZIP building
   session.js            # SenderRoom, ReceiverLink, approval, reconnect
   transfer.js           # resume-aware sender, disk/memory writers
@@ -257,6 +262,7 @@ vendor/
 - A 6-digit manual code is still guessable; approval and room lock are the mitigations.
 - Background tabs are throttled by browsers. Keep both tabs visible.
 - OPFS ZIP creation needs free browser storage and can take time for large folders.
+- The custom cursor and 3D tilt run only on fine-pointer devices without reduced-motion preference; form fields keep the native text cursor.
 
 ## Credits
 

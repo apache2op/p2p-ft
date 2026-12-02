@@ -35,6 +35,7 @@ import {
   sanitizeFileName,
   SpeedMeter,
 } from './utils.js';
+import { initEffects, setCursorSuppressed } from './effects.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -736,11 +737,13 @@ function showQr() {
   } else {
     dom.qrDialog.setAttribute('open', '');
   }
+  setCursorSuppressed(true);
   state.qrOpen = true;
 }
 
 function closeQr() {
   state.qrOpen = false;
+  setCursorSuppressed(false);
   if (typeof dom.qrDialog.close === 'function') dom.qrDialog.close();
   else dom.qrDialog.removeAttribute('open');
 }
@@ -2061,11 +2064,6 @@ function wireEvents() {
     dom.folderInput.click();
   });
   dom.dropzone.addEventListener('click', () => dom.fileInput.click());
-  dom.dropzone.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    event.preventDefault();
-    dom.fileInput.click();
-  });
   dom.fileInput.addEventListener('change', () => {
     void addFromFileList(dom.fileInput.files, { folder: false });
     dom.fileInput.value = '';
@@ -2179,6 +2177,7 @@ function wireEvents() {
   });
   dom.qrDialog.addEventListener('close', () => {
     state.qrOpen = false;
+    setCursorSuppressed(false);
   });
 
   dom.alertDismiss.addEventListener('click', () => hideAlert());
@@ -2233,6 +2232,7 @@ async function addFromDrop(dataTransfer) {
 /* ------------------------------------------------------------------ */
 
 function init() {
+  initEffects();
   wireEvents();
   showView('landing');
 
