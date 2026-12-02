@@ -1,4 +1,5 @@
 import { APP_CONFIG, PROTOCOL_VERSION } from './config.js';
+import { buildPeerOptions, loadIceServers } from './turn.js';
 import {
   createId,
   hmacProof,
@@ -28,7 +29,7 @@ const PEER_ERROR_MESSAGES = {
   'socket-closed': 'The signaling connection closed. Please try again.',
   'ssl-unavailable': 'A secure connection to the signaling server could not be established.',
   webrtc: 'WebRTC negotiation failed. Please try again.',
-  'negotiation-failed': 'Could not establish a direct connection. A firewall or NAT may be blocking it.',
+  'negotiation-failed': 'Could not establish a direct connection. This network may need a TURN relay. Configure TURN in js/config.js or try another network.',
   'connection-closed': 'The connection was closed.',
   disconnected: 'Disconnected from the signaling server.',
 };
@@ -100,11 +101,18 @@ export class SenderRoom {
     this.blockedTokens = new Set();
     this.locked = false;
     this.destroyed = false;
+    this.peerOptions = null;
+    this.relayStatus = null;
     this._signalingTimer = null;
     this._signalingAttempts = 0;
   }
 
   async start() {
+    const relay = await loadIceServers();
+    if (this.destroyed) throw new SessionError('canceled', 'Canceled.');
+    this.relayStatus = relay;
+    this.peerOptions = buildPeerOptions(relay.iceServers);
+    this.handlers.onRelayStatus?.(relay);
     await this._createPeer();
     return this;
   }
@@ -120,7 +128,7 @@ export class SenderRoom {
       }
       let peer;
       try {
-        peer = new PeerClass(this.roomId, APP_CONFIG.peer);
+        peer = new PeerClass(this.roomId, this.peerOptions || APP_CONFIG.peer);
       } catch (error) {
         reject(new SessionError('peer-init', error?.message || 'Could not initialize PeerJS.'));
         return;
@@ -598,6 +606,8 @@ export class ReceiverLink {
     this.destroyed = false;
     this.fatal = false;
     this.approved = false;
+    this.peerOptions = null;
+    this.relayStatus = null;
     this.reconnectAttempts = 0;
     this._reconnectTimer = null;
     this._challengeTimer = null;
@@ -607,6 +617,11 @@ export class ReceiverLink {
   }
 
   async start() {
+    const relay = await loadIceServers();
+    if (this.destroyed) throw new SessionError('canceled', 'Canceled.');
+    this.relayStatus = relay;
+    this.peerOptions = buildPeerOptions(relay.iceServers);
+    this.handlers.onRelayStatus?.(relay);
     await this._connect({ initial: true });
     return this;
   }
@@ -655,7 +670,7 @@ export class ReceiverLink {
       }
       let peer;
       try {
-        peer = new PeerClass(APP_CONFIG.peer);
+        peer = new PeerClass(this.peerOptions || APP_CONFIG.peer);
       } catch (error) {
         reject(new SessionError('peer-init', error?.message || 'Could not initialize PeerJS.'));
         return;
@@ -754,7 +769,7 @@ export class ReceiverLink {
         } catch {
           // ignore
         }
-        reject(new SessionError('timeout', 'Timed out connecting to the sender.'));
+        reject(new SessionError('timeout', 'Timed out connecting to the sender. This network may need a TURN relay.'));
       }, APP_CONFIG.connectTimeoutMs);
       this._connectTimer = timer;
 

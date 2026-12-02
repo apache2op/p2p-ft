@@ -1,0 +1,51 @@
+name: Deploy P2P Drop
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Refresh the 24-hour Turnix credentials every 12 hours.
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build static app
+        run: |
+          mkdir -p dist
+          cp -R index.html style.css LICENSE dist/
+          cp -R js vendor dist/
+
+      - name: Generate TURN credentials
+        env:
+          TURNIX_API_TOKEN: ${{ secrets.TURNIX_API_TOKEN }}
+        run: node scripts/fetch-turn-credentials.mjs dist/turn-credentials.json
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

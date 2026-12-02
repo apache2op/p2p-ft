@@ -598,6 +598,17 @@ function makeSenderHandlers(room) {
         setSignal(dom.senderSignal, 'error', 'Room closed');
       }
     },
+    onRelayStatus(status) {
+      if (state.room !== room) return;
+      state.relayStatus = status;
+      if (status.error) {
+        showAlert(`Relay unavailable: ${status.error} Direct connections may fail on restrictive networks.`, {
+          tone: 'warning',
+          key: 'turn',
+          autoHideMs: 9000,
+        });
+      }
+    },
     onReceiverPending(snapshot) {
       if (state.room !== room) return;
       updateReceiver(snapshot);
@@ -1452,6 +1463,17 @@ function makeReceiverHandlers(getLink) {
       } else if (status === 'offline') {
         setSignal(dom.receiverSignal, 'warn', 'Signaling offline');
         showAlert('Signaling server disconnected. Reconnecting…', { tone: 'warning', key: 'signaling' });
+      }
+    },
+    onRelayStatus(status) {
+      if (state.link !== getLink()) return;
+      state.relayStatus = status;
+      if (status.error) {
+        showAlert(`Relay unavailable: ${status.error} Direct connections may fail on restrictive networks.`, {
+          tone: 'warning',
+          key: 'turn',
+          autoHideMs: 9000,
+        });
       }
     },
     onStatus(status, info = {}) {

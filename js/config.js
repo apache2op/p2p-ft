@@ -41,6 +41,36 @@ export const APP_CONFIG = {
   // OPFS
   opfsPrefix: 'p2p-drop-',
 
+  // Relay / ICE configuration.
+  //
+  // Direct WebRTC fails on many mobile and corporate networks (symmetric NAT,
+  // UDP blocking, CGNAT). A TURN relay is required for those networks.
+  //
+  // This repo deploys through GitHub Actions, which generates a short-lived
+  // Turnix credential file (`./turn-credentials.json`) at deploy time. Add the
+  // Turnix project API token as the `TURNIX_API_TOKEN` repository secret; the
+  // token itself is never committed.
+  //
+  // For a Worker-hosted broker instead, set `credentialsUrl` to the Worker URL.
+  // You can also paste a static `iceServers` array from any TURN provider.
+  turn: {
+    credentialsUrl: './turn-credentials.json',
+    iceServers: [],
+    stunServers: [
+      'stun:stun.l.google.com:19302',
+      'stun:stun.cloudflare.com:3478',
+    ],
+    // PeerJS's shared public TURN is best-effort only. It is often
+    // rate-limited or blocked on port 3478.
+    fallbackIceServers: [
+      {
+        urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
+        username: 'peerjs',
+        credential: 'peerjsp',
+      },
+    ],
+  },
+
   // PeerJS options. Leave host/port/path unset for the public PeerJS cloud.
   // For a self-hosted PeerServer, set host/port/path/secure here.
   peer: {
