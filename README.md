@@ -18,7 +18,7 @@ The app is plain HTML, CSS, and vanilla JavaScript. There is no build step and n
 - **Resume on reconnect** — if the data connection drops while both pages stay open, the sender resumes from the receiver's last durably written byte.
 - **QR invite links** — the room key lives in the URL fragment, so it is not sent to the hosting server.
 - **Landing interactions** — the room mockup and its “NO UPLOAD” sticker tilt together up to 10° in 3D, and a hollow neon-green arrow cursor expands over interactive elements.
-- **Responsive editorial UI** — light/dark themes, readable type, large touch targets, reduced-motion support, and a theme-aware custom scrollbar.
+- **Responsive editorial UI** — light/dark themes, readable type, large touch targets, reduced-motion support, and a slim neon-green scrollbar that matches the custom cursor.
 
 ## How it works
 
@@ -319,7 +319,7 @@ These checks were run during v2 development in Chromium through the OpenCode bro
 | 32 | Nonexistent room code reports closed/missing instead of reconnecting | Pass |
 | 33 | 375 px receiver room, name editor, lock alert, and offer panel: no horizontal overflow | Pass |
 | 34 | Lighthouse receiver view: Accessibility 100, Best Practices 100, SEO 100 | Pass |
-| 35 | Custom themed scrollbar in light and dark schemes | Implemented with theme variables; WebKit and Firefox rules |
+| 35 | Slim neon-green scrollbar matches the custom cursor in light and dark schemes | Implemented with theme variables; WebKit and Firefox rules |
 
 Notes:
 

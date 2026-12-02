@@ -23,9 +23,9 @@
   --ok-soft: #e0efe4;
   --shadow: 0 14px 38px rgba(23, 23, 19, 0.08);
   --shadow-soft: 0 2px 0 rgba(23, 23, 19, 0.03);
-  --scrollbar-track: #e7e2d6;
-  --scrollbar-thumb: #b9b1a0;
-  --scrollbar-thumb-hover: #b6e33c;
+  --scrollbar-track: transparent;
+  --scrollbar-thumb: var(--accent);
+  --scrollbar-thumb-hover: var(--accent-strong);
   --radius: 18px;
   --radius-sm: 11px;
   --font-ui: "Avenir Next", "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -59,9 +59,6 @@
     --ok-soft: #1b3326;
     --shadow: 0 20px 50px rgba(0, 0, 0, 0.34);
     --shadow-soft: 0 1px 0 rgba(255, 255, 255, 0.02);
-    --scrollbar-track: #0b0b09;
-    --scrollbar-thumb: #4b4a41;
-    --scrollbar-thumb-hover: #c8f45a;
   }
 }
 
@@ -76,7 +73,7 @@ html {
   scroll-behavior: smooth;
 }
 
-/* Custom theme scrollbar. Keep it visible for keyboard and touch users. */
+/* Custom neon-green scrollbar that matches the cursor. Keep it visible. */
 @supports not selector(::-webkit-scrollbar) {
   html {
     scrollbar-width: thin;
@@ -85,18 +82,17 @@ html {
 }
 
 ::-webkit-scrollbar {
-  width: 12px;
-  height: 12px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
   background: var(--scrollbar-track);
-  border-left: 1px solid var(--line);
 }
 
 ::-webkit-scrollbar-thumb {
-  min-height: 42px;
-  border: 3px solid var(--scrollbar-track);
+  min-height: 36px;
+  border: 1px solid transparent;
   border-radius: 999px;
   background: var(--scrollbar-thumb);
   background-clip: padding-box;
@@ -113,7 +109,7 @@ html {
 }
 
 ::-webkit-scrollbar-corner {
-  background: var(--scrollbar-track);
+  background: transparent;
 }
 
 body {
