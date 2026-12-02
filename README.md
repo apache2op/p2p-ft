@@ -1,208 +1,164 @@
-# P2P Drop
+# P2P Drop — v2
 
-A tiny, static peer-to-peer file transfer app. The sender creates a 6-digit room code, the receiver enters it, and the file travels directly between the two browsers over a WebRTC data channel. There is no application server, no upload storage, and no account.
+A static, serverless file-transfer room. One sender shares a 6-digit code or QR code, up to **10 receivers** join, and files travel directly between browsers over WebRTC. Folders are packaged as ZIPs. Nothing is uploaded to an application server.
 
-This README covers the implementation, the trade-offs, and the test cases that were used to validate v1.
+The app is plain HTML, CSS, and vanilla JavaScript. There is no build step and no runtime npm dependency. It is ready for GitHub Pages.
 
-## Features
+## v2 highlights
 
-- 6-digit numeric room code (sender creates, receiver enters).
-- One file per connection, up to 1 GB.
-- Direct browser-to-browser transfer over a WebRTC data channel.
-- Live progress bar, transferred/total bytes, speed, ETA, and remaining bytes.
-- Sender progress is based on receiver acknowledgements, not just bytes handed to the network stack.
-- Backpressure so a fast disk/CPU cannot flood the data channel.
-- Cancel from either side, connection-loss handling, and signaling reconnect with backoff.
-- Download fallback link if the browser blocks the automatic download.
-- Responsive dark/light UI with keyboard focus styles and reduced-motion support.
-- No build step, no npm dependency at runtime, and no backend.
+- **Drag and drop files or folders** — plus file/folder picker buttons for keyboard and mobile.
+- **Automatic folder ZIPs** — folders and multi-file selections are packaged into a ZIP with nested paths.
+- **Multiple packages** — a sender can queue several files/folders and send them independently.
+- **1:N rooms** — up to 10 receivers, with a maximum of 4 active transfers.
+- **Sender-controlled recipients** — select packages, select receivers, send. Different packages can go to different people.
+- **Approval and room lock** — QR joins are authenticated with a private 128-bit room key; manual 6-digit joins wait for sender approval. Lock the room when everyone has joined.
+- **5 GB packages** — stream to disk on Chromium desktop. The in-memory fallback is capped at 1 GB.
+- **Resume on reconnect** — if the data connection drops while both pages stay open, the sender resumes from the receiver's last durably written byte.
+- **QR invite links** — the room key lives in the URL fragment, so it is not sent to the hosting server.
+- **Responsive editorial UI** — light/dark themes, readable type, large touch targets, reduced-motion support.
 
 ## How it works
 
-1. The sender opens the app and chooses **Send a file**. PeerJS registers an ID such as `p2p-room-123456` with the signaling service.
-2. The receiver enters the 6-digit code. PeerJS performs the WebRTC handshake and the browsers open a data channel.
-3. The sender picks one file. The file is read in 64 KB chunks and sent over the data channel.
-4. The receiver validates the metadata, assembles the chunks into a `Blob`, and offers the file as a download.
+### Room and authentication
 
-Only the signaling handshake goes through PeerJS. File bytes go peer-to-peer over WebRTC. If a direct route cannot be established, a STUN/TURN server may relay the encrypted WebRTC traffic; the app does not upload the file to an application server.
+1. The sender creates a room and a 128-bit room key.
+2. PeerJS registers the sender as `p2p-v2-<6-digit-code>`.
+3. A QR invite contains `#code=<code>&key=<key>`.
+4. Every receiver sends a `hello` with:
+   - a stable per-page session token,
+   - its display name,
+   - capabilities (disk streaming, OPFS, maximum accepted package size),
+   - an HMAC proof of the room key when it joined by QR,
+   - optional resume state.
+5. The sender auto-approves a valid QR proof. A manual 6-digit join goes to the approval list. A locked room rejects new receivers; already approved receivers can reconnect.
+6. The sender can remove a receiver. Removed receiver tokens are blocked for the rest of the room.
 
-## Implementation
+The 6-digit code is a human-friendly room address, not a strong secret. QR/key joins get the stronger path; manual joins rely on sender approval and room lock.
 
-### Project layout
+### Packages, folders, and ZIPs
 
-```
-v1/
-  index.html          # landing, sender, receiver, and transfer panel markup
-  style.css           # responsive dark/light UI
-  js/
-    config.js         # app, transfer, timeout, and PeerJS settings
-    utils.js          # code generation, validation, formatting, speed meter
-    session.js        # PeerJS lifecycle and connection management
-    transfer.js       # chunking, backpressure, receiver state machine
-    main.js           # UI state machine and event wiring
-  vendor/
-    peerjs.min.js     # PeerJS 1.5.5 (MIT)
-    peerjs.LICENSE
-```
+A **package** is one unit the sender sends:
 
-The app uses native ES modules (`<script type="module">`) and plain CSS. There is no bundler and no generated output. All resource paths in `index.html` are relative, so the folder can be served from a domain root or a repository subpath.
+- A single selected file is sent as-is.
+- Multiple files or a folder are collected with relative paths and packaged into a ZIP.
+- The ZIP is built **in OPFS** (origin-private file system) using the vendored `client-zip` library.
+- ZIP entries use sanitized relative paths. Windows-reserved names and path traversal are handled.
+- Empty folders from drag-and-drop are preserved as ZIP directory entries.
+- Limits: **5 GB per package** and **1,000 files per ZIP**.
+- OPFS quota is checked before building. Old session ZIPs are cleaned up after 24 hours and when a session leaves.
 
-### Signaling and room codes
+The receiver gets one file or one ZIP. It never receives an unpacked folder tree.
 
-- `utils.js` generates a 6-digit code with `crypto.getRandomValues`.
-- The sender registers `p2p-room-<code>` with PeerJS. If the ID is already taken, `session.js` retries with a new code (up to three attempts).
-- The receiver connects to the same ID. A missing sender produces a clear "No sender found with that code" error.
-- PeerJS is vendored locally, so the app does not depend on a CDN at runtime. The default signaling service is the public PeerJS cloud; `js/config.js` can point at a self-hosted PeerServer instead.
+### 1:N scheduling
 
-### Raw data channel
-
-PeerJS's default `binary` serialization wraps messages in its own binarypack format and installs a data listener that can interfere with raw file chunks. This app passes:
-
-```js
-peer.connect(id, {
-  reliable: true,
-  serialization: 'raw',
-  metadata: { role: 'receiver' },
-});
-```
-
-and then uses `conn.dataChannel` directly. This gives the transfer code access to `bufferedAmount`, `bufferedAmountLowThreshold`, and the `bufferedamountlow` event. The receiver sets `binaryType = 'arraybuffer'` and reads all incoming data through PeerJS's single `conn.on('data')` path.
+- Up to **10 approved receivers** can be connected.
+- Up to **4 transfers** run at once; the rest are queued.
+- Each receiver has at most one active transfer at a time.
+- Sender progress is per job and uses receiver ACKs.
+- A slow receiver does not block the other receivers.
+- Sending a package to N receivers uploads it N times; the sender UI warns by showing per-receiver jobs.
 
 ### Transfer protocol
 
-Control messages are JSON strings; file payloads are binary `ArrayBuffer`s. Every message carries a transfer `id` so stale messages from a canceled or previous transfer are ignored.
+Control messages are JSON strings; file bytes are binary `ArrayBuffer` chunks.
 
-| Direction | Message | Payload | Purpose |
+| Direction | Message | Purpose |
+| --- | --- | --- |
+| Sender → Receiver | `challenge` | Random nonce for key authentication. |
+| Receiver → Sender | `hello` | Session token, name, capabilities, HMAC proof, resume state. |
+| Sender → Receiver | `approved` / `declined` / `room-locked` / `room-full` | Room admission. |
+| Sender → Receiver | `offer` | Package name, size, MIME, ZIP metadata. |
+| Receiver → Sender | `accept` / `decline` | Destination chosen and offset. |
+| Sender → Receiver | `meta` | Start/resume a package at an absolute byte offset. |
+| Sender → Receiver | binary chunks | 64 KB file data. |
+| Sender → Receiver | `done` | All chunks queued. |
+| Receiver → Sender | `ack` | `received` and durably `written` byte counts. |
+| Receiver → Sender | `complete` / `error` / `cancel` | Finish, failure, or cancellation. |
+| Sender → Receiver | `cancel` | Sender canceled a job. |
+
+### Receiving and resume
+
+The receiver has two writers:
+
+- **DiskWriter** — uses the File System Access API (`showSaveFilePicker`) and streams chunks into the chosen file. This is the 5 GB path and is available on Chromium desktop.
+- **MemoryWriter** — assembles a `Blob` in memory. This is the fallback for Firefox/Safari/mobile and is capped at 1 GB.
+
+Chunks are buffered briefly (about 1 MB) and written sequentially. ACKs carry both the total received and the durably written offset. On a connection drop:
+
+1. The receiver flushes, closes the file, and keeps the job/writer state.
+2. The receiver reconnects to the same room with its stable session token and resume offset.
+3. The sender matches the interrupted job and continues from that offset.
+4. The receiver reopens the partial file, truncates to the offset, and continues.
+
+Resume works while both pages remain open. A page reload loses the in-memory job state; reload resume is not part of v2.
+
+### Backpressure
+
+- Chunk size: 64 KB.
+- Sender pauses above 4 MB buffered; resumes below 1 MB.
+- `bufferedamountlow` is used instead of polling.
+- A 30-second stall timeout protects against dead channels.
+- Sender progress uses ACKs, not just bytes handed to the data channel.
+
+## Browser support and limits
+
+| Feature | Chromium desktop | Firefox / Safari | Mobile |
 | --- | --- | --- | --- |
-| Sender → Receiver | `meta` | `v`, `type`, `id`, `name`, `size`, `mime` | Start a transfer. |
-| Sender → Receiver | binary | up to 64 KB per chunk | File data. |
-| Sender → Receiver | `done` | `id`, `size` | All chunks have been queued. |
-| Receiver → Sender | `ack` | `id`, `received` | Progress acknowledgement. |
-| Receiver → Sender | `complete` | `id`, `received` | Blob assembled and handed to the UI. |
-| Receiver → Sender | `error` | `id`, `message` | Validation or assembly failure. |
-| Receiver → Sender | `cancel` | `id`, `reason` | Receiver cancelled. |
-| Sender → Receiver | `cancel` | `id`, `reason` | Sender cancelled. |
+| 6-digit / QR room | Yes | Yes | Yes |
+| Drag/drop | Yes | Yes | Picker fallback |
+| Folder → ZIP in OPFS | Yes | OPFS support varies | OPFS support varies |
+| Disk streaming | Yes | No reliable directory/file stream | Limited |
+| 5 GB package | Yes | No; 1 GB memory fallback | No practical 5 GB path |
+| Resume after reconnect | Yes | Yes (memory fallback) | Yes (memory fallback) |
 
-The receiver validates the declared size against the 1 GB cap, checks every chunk for a sane length, rejects data that exceeds the declared total, and only builds the Blob when the received byte count matches. It sends an acknowledgement roughly every 256 KB or 500 ms, whichever comes first, to avoid flooding the control channel with ACKs.
+Hard limits:
 
-### Chunking and backpressure
+- 10 receivers per room.
+- 4 active transfers.
+- 5 GB per package.
+- 1,000 files per ZIP.
+- 1 GB in-memory fallback.
+- 1 file/ZIP delivered per package.
 
-`transfer.js` sends 64 KB chunks. Before each chunk it checks `dc.bufferedAmount`:
+The 5 GB path depends on browser storage quota for the sender's OPFS ZIP and the receiver's free disk space. Both are checked/reported as errors.
 
-- Above 4 MB, it waits for `bufferedamountlow` (threshold 1 MB) before continuing.
-- The wait has a 30-second stall timeout and responds to the abort signal used by Cancel.
-- The sender's visible progress uses ACKed bytes from the receiver, so the bar reflects what the receiver has actually accepted.
+## Security notes
 
-This avoids the classic "queue the whole file and hope" failure mode, where the browser buffers hundreds of megabytes and memory use spikes.
+- WebRTC data channels use DTLS in transit. The app does not add a separate end-to-end identity layer.
+- The QR key is a 128-bit random value. It is placed in the URL **fragment**, which browsers do not send to GitHub Pages. The sender verifies an HMAC challenge before auto-approving.
+- The 6-digit code has only one million combinations. Manual joins are not auto-approved; the sender must approve them. Lock the room when all expected receivers have joined.
+- For stronger manual-entry security, use a self-hosted PeerServer with rate limiting and share the QR/link rather than the bare code.
+- The receiver selects the save destination explicitly. A canceled transfer can leave a partial file at the destination; it is not silently overwritten.
+- A TURN relay may carry encrypted WebRTC traffic when a direct route fails. It cannot read file contents but can observe connection metadata.
+- There is no cryptographic file checksum in v2. Byte counts and ordered delivery are validated; compare a hash out of band for high-assurance transfers.
 
-### Receiver assembly and download
+## Run locally
 
-The receiver keeps chunks in an array and creates a single `Blob` when `done` arrives. It then:
-
-- Sanitizes the filename for the download attribute.
-- Creates an object URL and updates a visible **Download file** link.
-- Attempts an automatic download, with the visible link as the fallback if the browser blocks it.
-- Revokes the previous object URL when a new transfer starts or the app resets.
-
-The 1 GB limit exists because the receiver holds the whole file in memory. Above 512 MB the UI shows a warning about low-memory devices.
-
-### UI state and failure handling
-
-`main.js` keeps a small state machine covering landing, sender, receiver, connecting, transferring, finalizing, done, and error states. Important behaviors:
-
-- The sender can choose a file while waiting, but **Send file** stays disabled until a receiver connects.
-- Cancelling an active transfer asks for confirmation and sends a best-effort `cancel` control message before closing.
-- A receiver disconnect, sender disconnect, signaling loss, connection error, or assembly error each produce a specific status and recovery action.
-- Signaling disconnects show a non-fatal warning and retry with exponential backoff (1 s up to 30 s, six attempts). An existing data channel can keep working while signaling is down.
-- `beforeunload` warns if the user tries to close the tab during a transfer.
-- If the tab becomes hidden mid-transfer, the UI suggests keeping it visible because browsers throttle background tabs.
-
-## Advantages
-
-- **No backend and no upload.** The file never lands on an application server; the two browsers exchange it directly.
-- **Simple deployment.** It is a handful of static files plus a vendored library. GitHub Pages, S3, nginx, or any static host works.
-- **No accounts, no database, no storage costs.** The only third-party dependency is signaling/STUN/TURN.
-- **Small surface area.** No framework, no build pipeline, no package manager at runtime, and no hidden server code.
-- **Thoughtful transfer behavior.** Backpressure, ACK-based progress, stall detection, cancel, and explicit error states make it more than a toy demo.
-- **Good default UX.** A single code, one clear action per side, responsive layout, dark/light themes, focus styles, and a download fallback.
-- **Privacy-friendly default.** File bytes do not pass through PeerJS; only the handshake does. WebRTC encrypts the data channel in transit.
-
-## Disadvantages and limitations
-
-- **Signaling dependency.** New connections require the PeerJS cloud by default. It has no SLA and can be blocked or rate-limited. A self-hosted PeerServer is recommended for production.
-- **Room codes are guessable.** Six digits give one million possibilities. A malicious peer that can reach the signaling service could guess or enumerate a code and connect before the intended receiver. The code is a rendezvous identifier, not a secret.
-- **No identity verification.** WebRTC provides transport encryption, but the app does not verify who is on the other end. Do not send sensitive files to an untrusted peer.
-- **NAT/firewall failures are possible.** Some networks block peer-to-peer traffic. TURN can relay the connection, but public TURN capacity is not guaranteed; a private TURN service is more reliable.
-- **1 GB in-memory cap.** The receiver holds the entire file in memory. Mobile devices can run out of memory well before 1 GB. Larger files need a streaming-to-disk design.
-- **One file per connection.** No queue, folder upload, drag-and-drop, or multi-file transfer in v1.
-- **No resume.** A dropped connection means starting the transfer again from zero.
-- **No cryptographic checksum.** The receiver checks byte counts, but not a SHA-256 or similar digest. For high-assurance use, compare a hash out of band.
-- **Background tabs are throttled.** Browsers may slow timers and network work when a tab is hidden. The UI warns, but it cannot override browser policy.
-- **No persistence.** Refreshing or closing the page loses the transfer and the download URL.
-- **Browser/OS variability.** Mobile Safari and some corporate networks are stricter about WebRTC, downloads, and background execution.
-
-## Test cases
-
-The following checks were run during development. The browser tests used Chromium through the OpenCode browser tool at `http://127.0.0.1:8080`; the protocol tests used a temporary Node harness that imported `transfer.js` with a fake data channel.
-
-| # | Area | Test | Expected | Result |
-| --- | --- | --- | --- | --- |
-| 1 | Syntax | `node --check` on every JS module | No syntax errors | Pass |
-| 2 | Happy path | 1 MiB + 12,345 byte transfer through the Node harness | `meta` → chunks → `done`, ACKs, `complete`, exact byte count | Pass (19 messages, 5 ACKs) |
-| 3 | Empty file | 0-byte file through the Node harness | 0-byte Blob, `complete`, no error | Pass |
-| 4 | Backpressure | Force an 8 MiB simulated buffer in the Node harness | Sender pauses, resumes on `bufferedamountlow`, sends all chunks | Pass |
-| 5 | Oversized metadata | Receiver receives a `meta` above the cap | Error response, no assembly | Pass |
-| 6 | Invalid code | Receiver enters `000000` with no sender | "No sender found…" alert; inputs re-enabled | Pass |
-| 7 | Sender cancel | Sender cancels a 20 MiB transfer | Receiver stops with a warning; sender returns to landing | Pass |
-| 8 | Receiver cancel | Receiver cancels a 12 MiB transfer | Sender shows "Canceled"; receiver returns to landing | Pass |
-| 9 | Sender disconnect | Sender session closed mid-transfer | Receiver shows a stopped/connection-lost warning | Pass |
-| 10 | Signaling loss | Force `peer.disconnect()` while waiting | Warning appears, reconnect succeeds, waiting status returns | Pass |
-| 11 | Copy code | Click **Copy**; also force the Clipboard API to reject | "Copied" on success; manual-copy alert on failure | Pass |
-| 12 | Oversized file UI | Select a simulated >1 GB file | Error note; **Send file** disabled | Pass |
-| 13 | Large-file warning | Select a simulated 600 MB file | Warning note; send remains available after connecting | Pass |
-| 14 | Download integrity | Send 2 MiB + 12,345 bytes; SHA-256 the downloaded file | Downloaded hash matches the sender's hash | Pass |
-| 15 | Larger browser transfer | Send 8 MiB + 12,345 bytes between two tabs | Both sides reach 100% / Done; receiver Blob is 8,400,953 bytes; no console errors | Pass |
-| 16 | Responsive layout | 375 px-wide iframe viewport; landing, receiver, sender, transfer panel; long filename | No horizontal overflow; long filename truncates | Pass |
-| 17 | Lighthouse | Chrome Lighthouse on the landing page | High accessibility/best-practices/SEO scores | Pass (100 / 100 / 100) |
-| 18 | Reset | **Start over** after a completed transfer | Panel hidden, code returns to `------`, file input cleared, Blob URL revoked | Pass |
-
-### Test notes
-
-- The 8 MiB browser test verified the receiver's in-page Blob size; the embedded browser's download capture was unreliable above roughly 5 MiB, so the 2 MiB case was used for byte-for-byte SHA-256 verification. The app itself produced the full Blob in both cases.
-- The protocol harness is a temporary development tool and is not part of the deployed `v1/` folder.
-- No physical mobile device, Safari, Firefox, real 1 GB transfer, or TURN-only network test was run. Those are the first checks to repeat before treating this as production software.
-- The test suite is manual/scripted rather than a committed CI pipeline. The table above is the reproducible acceptance checklist.
-
-## Local development
-
-The app is plain HTML, CSS, and JavaScript. There is no build step and no npm dependency.
-
-Browsers require a secure context for WebRTC and clipboard access, so do not open `index.html` with `file://`. Serve the `v1` folder over HTTP:
+Serve the repository root over HTTP. Do not use `file://`.
 
 ```sh
-cd v1
 python -m http.server 8080
 ```
 
-Then open <http://localhost:8080> in two tabs or two browsers. `localhost` counts as a secure context.
+Then open <http://localhost:8080> in two or more tabs.
 
 Any static server works, for example:
 
 ```sh
-npx serve v1
+npx serve .
 ```
 
-## Deploying to GitHub Pages
+`localhost` is a secure context. GitHub Pages provides HTTPS for real-device testing.
 
-All paths are relative, so there is no base-path configuration.
+## Deploy to GitHub Pages
 
-**Option A — publish the app at the repository root.** Copy the contents of `v1/` to the root of the branch you publish (often `main` or `gh-pages`), then in **Settings → Pages** choose **Deploy from a branch**, select the branch, and select `/ (root)`. The app is served at `https://<user>.github.io/<repo>/`.
+1. Push the `v2` branch (or merge it into your publishing branch).
+2. In GitHub: **Settings → Pages**.
+3. Choose **Deploy from a branch**.
+4. Select the branch and `/ (root)`.
+5. Open `https://<user>.github.io/<repo>/`.
 
-**Option B — keep the `v1/` folder.** Publish from the repository root and open `https://<user>.github.io/<repo>/v1/`. The relative paths inside `v1/` continue to work.
-
-**Option C — GitHub Actions.** Use `actions/upload-pages-artifact` with `path: v1` and deploy the resulting Pages artifact. This keeps the app in its own folder while publishing it at the site root.
-
-GitHub Pages serves over HTTPS, which satisfies the secure-context requirement for WebRTC and clipboard access.
+All paths are relative. No base-path configuration is needed.
 
 ## Configuration
 
@@ -210,27 +166,24 @@ Edit `js/config.js`:
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `roomPrefix` | `p2p-room-` | Prefix for PeerJS room IDs. Change it if the public PeerJS namespace is crowded. |
-| `codeLength` | `6` | Number of digits in a room code. Also update the input `maxlength`/pattern in `index.html` if you change this. |
-| `chunkSize` | `64 KB` | Size of each binary chunk. |
-| `highWaterMark` | `4 MB` | Sender pauses when the data channel buffer exceeds this. |
-| `lowWaterMark` | `1 MB` | Sender resumes when the buffer drains below this. |
-| `bufferWaitTimeoutMs` | `30 s` | Stall timeout while waiting for the buffer to drain. |
-| `maxFileSize` | `1 GB` | Hard cap for the in-memory MVP. |
-| `largeFileWarning` | `512 MB` | Show a warning above this size. |
-| `ackBytes` / `ackIntervalMs` | `256 KB` / `500 ms` | How often the receiver acknowledges progress. |
-| `maxChunkSize` | `1 MB` | Largest accepted binary chunk on the receiver. |
-| `maxControlLength` | `16 KB` | Largest accepted JSON control message. |
-| `peerOpenTimeoutMs` | `25 s` | How long to wait for the signaling connection. |
-| `connectTimeoutMs` | `30 s` | How long the receiver waits for the sender. |
-| `completeTimeoutMs` | `60 s` | How long the sender waits for final confirmation. |
-| `reconnectMaxAttempts` | `6` | Signaling reconnect attempts before giving up. |
-| `cancelFlushTimeoutMs` | `3 s` | How long a canceled session waits for queued data and the cancel message to drain before closing. |
-| `peer` | `{ debug: 0 }` | PeerJS options. Leave host/port/path unset to use the public PeerJS cloud. |
+| `codeLength` | `6` | Manual room code length. |
+| `keyBytes` | `16` | QR room-key size (128 bits). |
+| `maxReceivers` | `10` | Approved/pending receiver cap. |
+| `maxActiveTransfers` | `4` | Concurrent sender jobs. |
+| `maxFileSize` / `maxPackageSize` | `5 GB` | Package caps. |
+| `maxFilesPerPackage` | `1000` | ZIP file cap. |
+| `memoryFallbackLimit` | `1 GB` | Non-disk receiver cap. |
+| `chunkSize` | `64 KB` | Data-channel chunk size. |
+| `highWaterMark` / `lowWaterMark` | `4 MB` / `1 MB` | Backpressure. |
+| `ackBytes` / `ackIntervalMs` | `1 MB` / `500 ms` | Receiver ACK cadence. |
+| `offerTimeoutMs` | `120 s` | How long a receiver has to accept an offer. |
+| `completeTimeoutMs` | `120 s` | How long the sender waits for final confirmation. |
+| `reconnectMaxAttempts` | `8` | Receiver reconnect attempts. |
+| `peer` | `{ debug: 0 }` | PeerJS options. Leave host/port/path unset for PeerJS cloud. |
 
-### Using a self-hosted PeerServer
+### Self-hosted PeerServer
 
-The public PeerJS cloud is convenient but has no SLA. For production, run your own [PeerServer](https://github.com/peers/peerjs-server) and set:
+The public PeerJS cloud has no SLA. For production, run a PeerServer and set:
 
 ```js
 peer: {
@@ -242,21 +195,72 @@ peer: {
 },
 ```
 
-If you provide a custom `config` object (ICE servers), include your own STUN/TURN entries; otherwise PeerJS's defaults, including its public TURN server, are used. TURN credentials are visible to clients either way, so use short-lived credentials from your own TURN service for anything important.
+Add your own STUN/TURN configuration for reliable NAT traversal. TURN credentials are visible to clients; use short-lived credentials.
 
-## Browser support
+## Validation performed
 
-A modern browser with WebRTC data channel support is required: current Chrome, Edge, Firefox, and Safari. Both tabs must remain open for the duration of the transfer.
+These checks were run during v2 development in Chromium through the OpenCode browser tool.
 
-## Security notes
+| # | Area | Result |
+| --- | --- | --- |
+| 1 | JS syntax: `node --check` on all modules | Pass |
+| 2 | Manual room join + sender approval | Pass |
+| 3 | QR invite with 128-bit key: auto-approved, no manual step | Pass |
+| 4 | Wrong QR key: rejected with “Invalid room key”, no pending receiver | Pass |
+| 5 | Room lock: late receiver rejected with “room locked” | Pass |
+| 6 | 10 receivers connected; 11th got “room full” | Pass |
+| 7 | 5 packages to 5 receivers: 4 active, 5th queued | Pass |
+| 8 | Different files sent to different receivers; both hashes matched | Pass |
+| 9 | 2 MB single file, memory fallback: SHA-256 matched | Pass |
+| 10 | Folder with nested paths → ZIP → download → extract: files and contents matched | Pass |
+| 11 | 100 MB file to disk via File System Access path | Pass |
+| 12 | Mid-transfer connection drop at ~3 MB ACKed; resumed and final SHA-256 matched | Pass |
+| 13 | Oversized package: >5 GB rejected | Pass |
+| 14 | Oversized ZIP: 1,001 files rejected | Pass |
+| 15 | Drag/drop file created a package | Pass |
+| 16 | 375 px responsive check: landing, sender, receiver, transfer panel; no horizontal overflow | Pass |
+| 17 | Lighthouse landing: Accessibility 100, Best Practices 100, SEO 100 | Pass |
 
-- WebRTC data channels use DTLS in transit. The app does not add end-to-end identity or key verification on top of that.
-- The room code is generated with `crypto.getRandomValues`, but six digits are not a strong secret. A determined attacker who can reach the signaling service could guess or enumerate a code.
-- The receiver sanitizes the download filename and uses a Blob URL, not a server path.
-- Do not send secrets to an untrusted peer. A peer that knows the room code can connect before the intended receiver.
-- A TURN relay may carry the encrypted WebRTC traffic if a direct connection fails. It cannot read the file contents, but it can observe connection metadata.
-- For high-assurance transfers, compare a file hash out of band and use a private signaling/TURN deployment.
+Notes:
 
-## License
+- The 100 MB disk test used an OPFS-backed file handle in place of the native picker so the browser test could inspect the written bytes. The app code path (`DiskWriter` + `FileSystemWritableFileStream`) was exercised.
+- A real 5 GB transfer, native picker interaction, Firefox/Safari, physical mobile devices, and TURN-only networks were not tested.
+- Resume was tested for a reconnecting data channel with both pages open, not a page reload.
+- The ZIP builder stores files without compression, so a media-heavy folder will be approximately its original size.
 
-App code is provided as-is for this project. PeerJS is included under the MIT license; see `vendor/peerjs.LICENSE`.
+## Project layout
+
+```
+index.html              # landing, sender room, receiver room, QR dialog
+style.css               # responsive editorial UI
+js/
+  config.js             # limits, timeouts, PeerJS options
+  utils.js              # codes, keys, HMAC, paths, formatting
+  zip.js                # drag/drop traversal, OPFS ZIP building
+  session.js            # SenderRoom, ReceiverLink, approval, reconnect
+  transfer.js           # resume-aware sender, disk/memory writers
+  main.js               # UI state, packages, jobs, receivers
+vendor/
+  peerjs.min.js         # PeerJS 1.5.5
+  client-zip.js         # streaming ZIP generator
+  qrcode.js             # QR generator
+  *.LICENSE / *.txt     # upstream licenses
+```
+
+## Known limitations
+
+- No page-reload resume.
+- No checksum verification.
+- No folder save on non-Chromium receivers; they receive a ZIP (or a single file) instead.
+- 5 GB is not practical on Firefox/Safari/mobile; the app negotiates a 1 GB memory limit there.
+- Public PeerJS signaling has no SLA.
+- A 6-digit manual code is still guessable; approval and room lock are the mitigations.
+- Background tabs are throttled by browsers. Keep both tabs visible.
+- OPFS ZIP creation needs free browser storage and can take time for large folders.
+
+## Credits
+
+- PeerJS 1.5.5 — MIT.
+- client-zip 2.4.5 — MIT.
+- qrcode-generator 1.4.4 — MIT.
+- App code — MIT, see `LICENSE`.

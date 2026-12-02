@@ -1,4 +1,5 @@
-import { APP_CONFIG, CONTROL_VERSION } from './config.js';
+import { APP_CONFIG, PROTOCOL_VERSION } from './config.js';
+import { isAbortError } from './utils.js';
 
 export class TransferError extends Error {
   constructor(code, message) {
@@ -17,7 +18,7 @@ export function parseControl(data) {
     return null;
   }
   if (!message || typeof message !== 'object' || typeof message.type !== 'string') return null;
-  if (message.v !== undefined && message.v !== CONTROL_VERSION) return null;
+  if (message.v !== undefined && message.v !== PROTOCOL_VERSION) return null;
   return message;
 }
 
@@ -36,10 +37,6 @@ function sendJson(dc, message) {
   }
 }
 
-/**
- * Wait until the data channel has drained below its low-water mark.
- * Resolves immediately when the buffer is already small enough.
- */
 export function waitForBuffer(dc, signal) {
   if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
   if (!dc || dc.readyState !== 'open') {
@@ -90,57 +87,68 @@ export function waitForBuffer(dc, signal) {
 }
 
 /**
- * Send one file over a raw RTCDataChannel.
- * Protocol: meta (JSON) -> binary chunks -> done (JSON).
+ * Send a package file (raw file or OPFS ZIP) from an absolute offset.
+ * The receiver has already accepted the offer and opened its writer.
  */
-export async function sendFile({ dc, file, transferId, signal, onSent }) {
+export async function sendFileFromOffset({
+  dc,
+  file,
+  jobId,
+  name,
+  mime,
+  offset = 0,
+  signal,
+  onSent,
+}) {
   if (!dc || dc.readyState !== 'open') {
     throw new TransferError('closed', 'The connection is not open.');
   }
-  if (!file || typeof file.size !== 'number' || file.size < 0) {
-    throw new TransferError('invalid-file', 'No readable file was selected.');
+  if (!file || typeof file.size !== 'number') {
+    throw new TransferError('invalid-file', 'No readable package was selected.');
   }
   if (file.size > APP_CONFIG.maxFileSize) {
     throw new TransferError(
       'file-too-large',
-      `Files are limited to ${APP_CONFIG.maxFileSize / (1024 * 1024 * 1024)} GB in this version.`,
+      `Packages are limited to ${APP_CONFIG.maxFileSize / (1024 * 1024 * 1024)} GB.`,
     );
   }
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > file.size) {
+    throw new TransferError('bad-offset', 'The resume offset is invalid.');
+  }
 
-  const meta = {
-    v: CONTROL_VERSION,
+  sendJson(dc, {
+    v: PROTOCOL_VERSION,
     type: 'meta',
-    id: transferId,
-    name: String(file.name || 'file').slice(0, APP_CONFIG.maxNameLength),
+    jobId,
+    name,
     size: file.size,
-    mime: String(file.type || 'application/octet-stream').slice(0, APP_CONFIG.maxMimeLength),
-  };
+    mime: mime || 'application/octet-stream',
+    offset,
+  });
 
-  sendJson(dc, meta);
-
-  let sent = 0;
-  for (let offset = 0; offset < file.size; offset += APP_CONFIG.chunkSize) {
+  let sent = offset;
+  for (let position = offset; position < file.size; position += APP_CONFIG.chunkSize) {
     throwIfAborted(signal);
     await waitForBuffer(dc, signal);
     throwIfAborted(signal);
 
-    const end = Math.min(offset + APP_CONFIG.chunkSize, file.size);
+    const end = Math.min(position + APP_CONFIG.chunkSize, file.size);
     let buffer;
     try {
-      buffer = await file.slice(offset, end).arrayBuffer();
+      buffer = await file.slice(position, end).arrayBuffer();
     } catch {
-      throw new TransferError('read-failed', 'Could not read the selected file.');
+      throw new TransferError('read-failed', 'Could not read the package file.');
     }
 
     throwIfAborted(signal);
     if (!buffer || buffer.byteLength === 0) {
-      throw new TransferError('read-failed', 'The selected file could not be read.');
+      throw new TransferError('read-failed', 'The package file could not be read.');
     }
 
     try {
       dc.send(buffer);
     } catch (error) {
-      throw new TransferError('send-failed', error?.message || 'Could not send file data.');
+      throw new TransferError('send-failed', error?.message || 'Could not send package data.');
     }
 
     sent += buffer.byteLength;
@@ -149,289 +157,499 @@ export async function sendFile({ dc, file, transferId, signal, onSent }) {
 
   throwIfAborted(signal);
   sendJson(dc, {
-    v: CONTROL_VERSION,
+    v: PROTOCOL_VERSION,
     type: 'done',
-    id: transferId,
+    jobId,
     size: file.size,
   });
 
   return sent;
 }
 
+const FLUSH_BYTES = 1024 * 1024;
+const FLUSH_MS = 500;
+
+function concatenate(chunks, total) {
+  const output = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    const view = chunk instanceof ArrayBuffer
+      ? new Uint8Array(chunk)
+      : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    output.set(view, offset);
+    offset += view.byteLength;
+  }
+  return output;
+}
+
 /**
- * Receives one file at a time, validates the protocol, sends ACKs, assembles a Blob,
- * and hands it to onDone.
+ * A receiver-side writer backed by the File System Access API.
+ * Partial data is committed on close() so a reconnect can reopen at the
+ * last durable offset.
  */
-export class FileReceiver {
+export class DiskWriter {
+  constructor(fileHandle, name, mime) {
+    this.fileHandle = fileHandle;
+    this.name = name;
+    this.mime = mime;
+    this.writable = null;
+    this.written = 0;
+  }
+
+  isOpen() {
+    return Boolean(this.writable);
+  }
+
+  async open(offset = 0) {
+    if (this.writable) await this.close();
+    this.writable = await this.fileHandle.createWritable({ keepExistingData: offset > 0 });
+    if (offset > 0) {
+      await this.writable.truncate(offset);
+      await this.writable.seek(offset);
+    } else {
+      await this.writable.truncate(0);
+      await this.writable.seek(0);
+    }
+    this.written = offset;
+  }
+
+  async write(buffer) {
+    if (!this.writable) throw new TransferError('writer-closed', 'The save file is not open.');
+    await this.writable.write(buffer);
+    this.written += buffer.byteLength;
+  }
+
+  async close() {
+    if (!this.writable) return;
+    const writable = this.writable;
+    this.writable = null;
+    await writable.close();
+  }
+
+  async abort() {
+    if (!this.writable) return;
+    const writable = this.writable;
+    this.writable = null;
+    await writable.abort().catch(() => {});
+  }
+
+  getResult() {
+    return {
+      mode: 'disk',
+      name: this.name,
+      mime: this.mime,
+      size: this.written,
+      fileHandle: this.fileHandle,
+    };
+  }
+}
+
+/**
+ * Memory fallback writer for browsers without the File System Access API.
+ * The whole file is held in memory, so this path is capped at 1 GB.
+ */
+export class MemoryWriter {
+  constructor(name, mime) {
+    this.name = name;
+    this.mime = mime || 'application/octet-stream';
+    this.chunks = [];
+    this.written = 0;
+    this.blob = null;
+  }
+
+  isOpen() {
+    return true;
+  }
+
+  async open(offset = 0) {
+    if (offset > this.written) {
+      throw new TransferError('bad-offset', 'The in-memory save offset is invalid.');
+    }
+    this.trimTo(offset);
+    this.written = offset;
+    this.blob = null;
+  }
+
+  trimTo(offset) {
+    if (offset >= this.written) return;
+    let remaining = offset;
+    const kept = [];
+    for (const chunk of this.chunks) {
+      if (remaining <= 0) break;
+      if (chunk.byteLength <= remaining) {
+        kept.push(chunk);
+        remaining -= chunk.byteLength;
+      } else {
+        kept.push(chunk.slice(0, remaining));
+        remaining = 0;
+      }
+    }
+    this.chunks = kept;
+    this.written = offset;
+  }
+
+  async write(buffer) {
+    this.chunks.push(buffer);
+    this.written += buffer.byteLength;
+    if (this.written > APP_CONFIG.memoryFallbackLimit) {
+      throw new TransferError(
+        'memory-limit',
+        `The in-memory fallback is limited to ${APP_CONFIG.memoryFallbackLimit / (1024 * 1024 * 1024)} GB.`,
+      );
+    }
+  }
+
+  async close() {
+    this.blob = new Blob(this.chunks, { type: this.mime });
+  }
+
+  async abort() {
+    this.chunks = [];
+    this.written = 0;
+    this.blob = null;
+  }
+
+  getResult() {
+    return {
+      mode: 'memory',
+      name: this.name,
+      mime: this.mime,
+      size: this.written,
+      blob: this.blob,
+    };
+  }
+}
+
+/**
+ * Receives one package on one connection. The session feeds it strings and
+ * ArrayBuffers in order; it writes durably, ACKs progress, and exposes resume
+ * information on interruption.
+ */
+export class TransferReceiver {
   constructor({
-    maxSize = APP_CONFIG.maxFileSize,
-    maxChunkSize = APP_CONFIG.maxChunkSize,
+    jobId,
+    name,
+    size,
+    mime,
+    writer,
     sendControl,
-    onMeta,
     onProgress,
-    onFinishing,
     onDone,
     onError,
     onCancel,
+    onInterrupted,
   }) {
-    this.maxSize = maxSize;
-    this.maxChunkSize = maxChunkSize;
+    this.jobId = jobId;
+    this.name = name;
+    this.size = size;
+    this.mime = mime || 'application/octet-stream';
+    this.writer = writer;
     this.sendControl = sendControl;
-    this.onMeta = onMeta;
     this.onProgress = onProgress;
-    this.onFinishing = onFinishing;
     this.onDone = onDone;
     this.onError = onError;
     this.onCancel = onCancel;
+    this.onInterrupted = onInterrupted;
 
     this.state = 'idle';
-    this.id = null;
-    this.name = null;
-    this.size = 0;
-    this.mime = 'application/octet-stream';
-    this.chunks = [];
     this.received = 0;
-    this.lastAckBytes = 0;
-    this.lastAckAt = 0;
-    this._generation = 0;
+    this.buffer = [];
+    this.bufferedBytes = 0;
+    this.lastAckWritten = 0;
+    this.flushTimer = null;
+    this.flushing = false;
+    this.flushAgain = false;
+    this.flushPromise = Promise.resolve();
+    this._chain = Promise.resolve();
+    this._interrupted = false;
   }
 
-  async handleData(data) {
+  handleData(data) {
+    let safeData = data;
+    if (data instanceof ArrayBuffer) {
+      safeData = data.slice(0);
+    } else if (ArrayBuffer.isView(data)) {
+      safeData = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+    }
+    this._chain = this._chain
+      .then(() => this._process(safeData))
+      .catch((error) => {
+        if (isAbortError(error)) return;
+        return this._fail(error?.message || 'The transfer failed.', { send: true, abortWriter: true });
+      });
+    return this._chain;
+  }
+
+  async _process(data) {
     if (typeof data === 'string') {
       const message = parseControl(data);
       if (!message) {
         this._fail('The sender sent an invalid control message.');
         return;
       }
-      await this._handleControl(message);
+      if (message.jobId && message.jobId !== this.jobId) return;
+      if (message.type === 'meta') {
+        await this._handleMeta(message);
+        return;
+      }
+      if (message.type === 'done') {
+        await this._handleDone(message);
+        return;
+      }
+      if (message.type === 'cancel') {
+        await this._handleCancel(String(message.reason || 'The sender canceled the transfer.').slice(0, 300));
+        return;
+      }
+      if (message.type === 'error') {
+        await this._fail(String(message.message || 'The sender reported an error.').slice(0, 300), {
+          send: false,
+          abortWriter: true,
+        });
+      }
       return;
     }
 
     let buffer = null;
-    if (data instanceof ArrayBuffer) {
-      buffer = data;
-    } else if (ArrayBuffer.isView(data)) {
-      buffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-    }
-
+    if (data instanceof ArrayBuffer) buffer = data;
+    else if (ArrayBuffer.isView(data)) buffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
     if (!buffer) {
       this._fail('The sender sent an unsupported data format.');
       return;
     }
-
-    this._handleChunk(buffer);
+    await this._handleChunk(buffer);
   }
 
-  abort({ notify = false, reason = 'Receiver canceled the transfer.' } = {}) {
-    const canNotify =
-      notify && this.id && (this.state === 'receiving' || this.state === 'assembling');
-    if (canNotify) {
-      this._sendControl({ v: CONTROL_VERSION, type: 'cancel', id: this.id, reason });
-    }
-    this.reset();
-  }
-
-  reset() {
-    this._generation += 1;
-    this.state = 'idle';
-    this.id = null;
-    this.name = null;
-    this.size = 0;
-    this.mime = 'application/octet-stream';
-    this.chunks = [];
-    this.received = 0;
-    this.lastAckBytes = 0;
-    this.lastAckAt = 0;
-  }
-
-  async _handleControl(message) {
-    switch (message.type) {
-      case 'meta':
-        this._handleMeta(message);
-        break;
-      case 'done':
-        await this._handleDone(message);
-        break;
-      case 'error':
-        this._fail(String(message.message || 'The sender reported an error.').slice(0, 300), { send: false });
-        break;
-      case 'cancel':
-        this._handleCancel(String(message.reason || 'The sender canceled the transfer.').slice(0, 300), { send: false });
-        break;
-      default:
-        // Ignore ACK/complete/unknown messages sent in the wrong direction.
-        break;
-    }
-  }
-
-  _handleMeta(message) {
-    const valid =
-      typeof message.id === 'string' &&
-      message.id.length > 0 &&
-      message.id.length <= 128 &&
-      typeof message.name === 'string' &&
-      message.name.length <= APP_CONFIG.maxNameLength &&
-      Number.isSafeInteger(message.size) &&
-      message.size >= 0 &&
-      message.size <= this.maxSize &&
-      typeof message.mime === 'string' &&
-      message.mime.length <= APP_CONFIG.maxMimeLength;
-
-    if (!valid) {
-      const text =
-        Number.isSafeInteger(message.size) && message.size > this.maxSize
-          ? `The sender tried to send a file larger than ${this.maxSize / (1024 * 1024 * 1024)} GB.`
-          : 'The sender sent invalid file information.';
-      this._rejectMeta(message, text);
+  async _handleMeta(message) {
+    if (message.jobId !== this.jobId) return;
+    if (!Number.isSafeInteger(message.size) || message.size < 0 || message.size > APP_CONFIG.maxFileSize) {
+      this._fail('The sender sent an invalid file size.');
       return;
     }
-
-    if (this.state === 'receiving' || this.state === 'assembling') {
-      this._fail('A transfer is already in progress.');
+    if (message.size !== this.size) {
+      this._fail('The sender changed the package size.');
       return;
     }
-
-    if (this.state === 'done') this.reset();
-
+    const offset = Number(message.offset);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > this.size) {
+      this._fail('The sender sent an invalid resume offset.');
+      return;
+    }
+    if (this.writer.written !== offset || !this.writer.isOpen()) {
+      try {
+        await this.writer.open(offset);
+      } catch (error) {
+        this._fail(error?.message || 'Could not open the save destination.', { send: true, abortWriter: false });
+        return;
+      }
+    }
     this.state = 'receiving';
-    this.id = message.id;
-    this.name = message.name;
-    this.size = message.size;
-    this.mime = message.mime || 'application/octet-stream';
-    this.chunks = [];
-    this.received = 0;
-    this.lastAckBytes = 0;
-    this.lastAckAt = performance.now();
-
-    this.onMeta?.({ id: this.id, name: this.name, size: this.size, mime: this.mime });
-    this._sendControl({ v: CONTROL_VERSION, type: 'ack', id: this.id, received: 0 });
+    this.received = offset;
+    this.lastAckWritten = offset;
+    this._interrupted = false;
+    this._sendAck();
+    this.onProgress?.({ received: this.received, written: this.writer.written, size: this.size });
   }
 
-  _handleChunk(buffer) {
+  async _handleChunk(buffer) {
     if (this.state !== 'receiving') {
-      this._fail('Received file data before file information.');
+      this._fail('Received package data before the transfer started.');
       return;
     }
-
     const length = buffer.byteLength;
     if (length <= 0) return;
-
-    if (length > this.maxChunkSize) {
+    if (length > APP_CONFIG.chunkSize * 2) {
       this._fail('The sender sent an oversized data chunk.');
       return;
     }
-
     if (this.received + length > this.size) {
-      this._fail('The sender sent more data than the declared file size.');
+      this._fail('The sender sent more data than the declared package size.');
       return;
     }
 
-    this.chunks.push(buffer);
+    this.buffer.push(buffer);
+    this.bufferedBytes += length;
     this.received += length;
-    this.onProgress?.({ received: this.received, total: this.size });
-    this._maybeAck();
+    this.onProgress?.({ received: this.received, written: this.writer.written, size: this.size });
+
+    if (this.bufferedBytes >= FLUSH_BYTES) {
+      await this.flushBuffer();
+    } else if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        void this.flushBuffer();
+      }, FLUSH_MS);
+    }
   }
 
-  _maybeAck() {
-    const now = performance.now();
-    if (
-      this.received - this.lastAckBytes >= APP_CONFIG.ackBytes ||
-      now - this.lastAckAt >= APP_CONFIG.ackIntervalMs
-    ) {
-      this.lastAckBytes = this.received;
-      this.lastAckAt = now;
-      this._sendControl({ v: CONTROL_VERSION, type: 'ack', id: this.id, received: this.received });
+  async flushBuffer(force = false) {
+    if (this.flushing) {
+      this.flushAgain = true;
+      return this.flushPromise;
     }
+    if (!this.buffer.length) return;
+    if (!force && this.bufferedBytes < FLUSH_BYTES) return;
+
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+
+    const chunks = this.buffer;
+    const total = this.bufferedBytes;
+    this.buffer = [];
+    this.bufferedBytes = 0;
+    this.flushing = true;
+
+    this.flushPromise = (async () => {
+      try {
+        const buffer = concatenate(chunks, total);
+        await this.writer.write(buffer);
+        this.lastAckWritten = this.writer.written;
+        this._sendAck();
+        this.onProgress?.({ received: this.received, written: this.writer.written, size: this.size });
+      } finally {
+        this.flushing = false;
+        if (this.flushAgain) {
+          this.flushAgain = false;
+          await this.flushBuffer(true);
+        }
+      }
+    })();
+
+    return this.flushPromise;
   }
 
   async _handleDone(message) {
-    if (this.state === 'done' && message.id === this.id) return;
-    if (this.state !== 'receiving' || message.id !== this.id) {
-      this._fail('The sender finished an unknown transfer.');
-      return;
-    }
-
+    if (this.state === 'done') return;
+    if (message.jobId !== this.jobId) return;
     if (Number.isSafeInteger(message.size) && message.size !== this.size) {
-      this._fail('The sender finished with a different file size.');
+      this._fail('The sender finished with a different package size.');
       return;
     }
-
     if (this.received !== this.size) {
       this._fail(`Transfer incomplete: received ${this.received} of ${this.size} bytes.`);
       return;
     }
 
-    this.state = 'assembling';
-    const chunks = this.chunks;
-    this.chunks = [];
-    const generation = this._generation;
-
     try {
-      this.onFinishing?.();
-      // Let the UI paint the "preparing download" state before a large Blob copy.
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      if (generation !== this._generation) return;
-
-      const blob = new Blob(chunks, { type: this.mime || 'application/octet-stream' });
-      const result = {
-        id: this.id,
-        name: this.name,
-        size: this.size,
-        mime: this.mime,
-        blob,
-      };
-
+      await this.flushBuffer(true);
+      while (this.flushing) await this.flushPromise;
+      await this.writer.close();
+      if (this.writer.written !== this.size) {
+        this._fail('The saved file is incomplete.');
+        return;
+      }
       this.state = 'done';
-      await this.onDone?.(result);
-      if (generation !== this._generation) return;
+      this._sendAck();
+      this.onDone?.(this.writer.getResult());
       this._sendControl({
-        v: CONTROL_VERSION,
+        v: PROTOCOL_VERSION,
         type: 'complete',
-        id: this.id,
-        received: this.received,
+        jobId: this.jobId,
+        received: this.size,
+        written: this.writer.written,
       });
+    } catch (error) {
+      this._fail(error?.message || 'Could not finish writing the package.', { send: true, abortWriter: false });
+    }
+  }
+
+  async _handleCancel(reason) {
+    this.state = 'canceled';
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    await this.writer.abort().catch(() => {});
+    this.onCancel?.(reason);
+  }
+
+  async cancel(reason = 'Receiver canceled the transfer.', { notify = true } = {}) {
+    if (notify) {
+      this._sendControl({
+        v: PROTOCOL_VERSION,
+        type: 'cancel',
+        jobId: this.jobId,
+        reason,
+      });
+    }
+    await this._handleCancel(reason);
+  }
+
+  async discard() {
+    this.state = 'canceled';
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    try {
+      await this.flushPromise;
     } catch {
-      if (generation !== this._generation) return;
-      this._fail('Could not assemble the file. It may be too large for this device.', { send: true });
+      // The pending flush may fail if the connection is already gone.
     }
+    await this.writer.abort().catch(() => {});
   }
 
-  _handleCancel(reason, { send = true } = {}) {
-    if (send && this.id) {
-      this._sendControl({ v: CONTROL_VERSION, type: 'cancel', id: this.id, reason });
+  async _fail(message, { send = true, abortWriter = false } = {}) {
+    if (this.state === 'error' || this.state === 'canceled') return;
+    const text = String(message || 'The transfer failed.').slice(0, 300);
+    this.state = 'error';
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
     }
-    const hadTransfer = this.state !== 'idle';
-    this.reset();
-    if (hadTransfer) this.onCancel?.(reason);
+    if (send) {
+      this._sendControl({
+        v: PROTOCOL_VERSION,
+        type: 'error',
+        jobId: this.jobId,
+        message: text,
+      });
+    }
+    if (abortWriter) await this.writer.abort().catch(() => {});
+    this.onError?.(new TransferError('receiver-error', text));
   }
 
-  _fail(message, { send = true } = {}) {
-    if (send && this.id) {
-      this._sendControl({ v: CONTROL_VERSION, type: 'error', id: this.id, message });
+  async interrupt() {
+    if (this.state !== 'receiving') return this.getResumeInfo();
+    this._interrupted = true;
+    this.state = 'paused';
+    try {
+      await this.flushBuffer(true);
+      while (this.flushing) await this.flushPromise;
+      await this.writer.close();
+    } catch {
+      // Keep the last durable offset even if the final flush fails.
     }
-    const hadTransfer = this.state !== 'idle';
-    this.reset();
-    if (hadTransfer) this.onError?.(new TransferError('receiver-error', message));
+    this.onInterrupted?.(this.getResumeInfo());
+    return this.getResumeInfo();
   }
 
-  _rejectMeta(message, text) {
-    const id =
-      typeof message?.id === 'string' && message.id.length > 0 && message.id.length <= 128
-        ? message.id
-        : null;
-    if (id) {
-      this._sendControl({ v: CONTROL_VERSION, type: 'error', id, message: text });
-    }
-    const hadTransfer = this.state !== 'idle';
-    this.reset();
-    if (hadTransfer || id) this.onError?.(new TransferError('receiver-error', text));
+  getResumeInfo() {
+    return {
+      jobId: this.jobId,
+      name: this.name,
+      size: this.size,
+      received: this.received,
+      written: this.writer.written,
+    };
+  }
+
+  _sendAck() {
+    this._sendControl({
+      v: PROTOCOL_VERSION,
+      type: 'ack',
+      jobId: this.jobId,
+      received: this.received,
+      written: this.writer.written,
+    });
   }
 
   _sendControl(message) {
     try {
       this.sendControl?.(message);
     } catch {
-      // The connection may already be closed; the sender will notice via close/timeout.
+      // The connection may already be closed; resume or close will handle it.
     }
   }
 }
