@@ -1,55 +1,51 @@
-/**
- * App-wide configuration.
- *
- * PeerJS is used only for signaling and connection setup. File bytes always
- * travel directly over the resulting RTCDataChannel.
- */
 export const APP_CONFIG = {
   appName: 'P2P Drop',
+  version: 2,
 
-  // PeerJS room IDs use this prefix: p2p-room-123456
-  roomPrefix: 'p2p-room-',
+  // Room identity
+  roomPrefix: 'p2p-v2-',
   codeLength: 6,
+  keyBytes: 16,
+  qrErrorCorrection: 'M',
 
-  // File transfer
-  chunkSize: 64 * 1024,          // 64 KB
-  highWaterMark: 4 * 1024 * 1024, // pause sending above 4 MB buffered
-  lowWaterMark: 1 * 1024 * 1024,  // resume when below 1 MB
+  // Limits
+  maxReceivers: 10,
+  maxActiveTransfers: 4,
+  maxFileSize: 5 * 1024 * 1024 * 1024, // 5 GB
+  maxPackageSize: 5 * 1024 * 1024 * 1024, // 5 GB
+  maxFilesPerPackage: 1000,
+  memoryFallbackLimit: 1 * 1024 * 1024 * 1024, // 1 GB
+  maxNameLength: 200,
+  maxReceiverNameLength: 40,
+
+  // Transfer
+  chunkSize: 64 * 1024,
+  highWaterMark: 4 * 1024 * 1024,
+  lowWaterMark: 1 * 1024 * 1024,
   bufferWaitTimeoutMs: 30000,
-  ackBytes: 256 * 1024,           // receiver ACKs every 256 KB...
-  ackIntervalMs: 500,             // ...or every 500 ms
-  maxChunkSize: 1024 * 1024,
-  maxFileSize: 1024 * 1024 * 1024, // 1 GB hard cap for the in-memory MVP
-  largeFileWarning: 512 * 1024 * 1024,
-  maxNameLength: 255,
-  maxMimeLength: 255,
-  maxControlLength: 16384,
+  ackBytes: 1024 * 1024,
+  ackIntervalMs: 500,
+  maxControlLength: 32768,
 
   // Timeouts
   peerOpenTimeoutMs: 25000,
   connectTimeoutMs: 30000,
-  completeTimeoutMs: 60000,
-  reconnectMaxAttempts: 6,
-  cancelFlushTimeoutMs: 3000, // wait for queued data (including a cancel) to drain
+  authTimeoutMs: 15000,
+  offerTimeoutMs: 120000,
+  completeTimeoutMs: 120000,
+  reconnectMaxAttempts: 8,
+  reconnectBaseDelayMs: 1000,
+  reconnectMaxDelayMs: 15000,
+  resumeHoldMs: 5 * 60 * 1000,
 
-  // PeerJS options.
-  //
-  // Leave host/port/path unset to use the public PeerJS cloud.
-  // To use a self-hosted PeerServer, set host/port/path/secure, for example:
-  //
-  // peer: {
-  //   host: 'peer.example.com',
-  //   port: 443,
-  //   path: '/',
-  //   secure: true,
-  //   debug: 0,
-  // },
-  //
-  // If you provide a custom `config`, include your own STUN/TURN servers;
-  // otherwise PeerJS's defaults (including its public TURN) are used.
+  // OPFS
+  opfsPrefix: 'p2p-drop-',
+
+  // PeerJS options. Leave host/port/path unset for the public PeerJS cloud.
+  // For a self-hosted PeerServer, set host/port/path/secure here.
   peer: {
     debug: 0,
   },
 };
 
-export const CONTROL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;

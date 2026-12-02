@@ -1,5 +1,13 @@
-import { APP_CONFIG } from './config.js';
-import { generateCode, isValidCode } from './utils.js';
+import { APP_CONFIG, PROTOCOL_VERSION } from './config.js';
+import {
+  createId,
+  hmacProof,
+  isValidCode,
+  normalizeReceiverName,
+  proofsMatch,
+  randomHex,
+  randomToken,
+} from './utils.js';
 
 export class SessionError extends Error {
   constructor(code, message) {
@@ -25,23 +33,10 @@ const PEER_ERROR_MESSAGES = {
   disconnected: 'Disconnected from the signaling server.',
 };
 
-const CONNECTION_ERROR_MESSAGES = {
-  'negotiation-failed': 'Could not establish a direct connection. A firewall or NAT may be blocking it.',
-  'connection-closed': 'The connection was closed.',
-  'not-open-yet': 'The connection is not open yet.',
-  'message-too-big': 'A message was too large for the connection.',
-};
-
 function normalizePeerError(error) {
   if (error instanceof SessionError) return error;
   const code = error?.type || 'unknown';
   return new SessionError(code, PEER_ERROR_MESSAGES[code] || error?.message || 'An unexpected signaling error occurred.');
-}
-
-function normalizeConnectionError(error) {
-  if (error instanceof SessionError) return error;
-  const code = error?.type || 'connection-error';
-  return new SessionError(code, CONNECTION_ERROR_MESSAGES[code] || error?.message || 'The data connection reported an error.');
 }
 
 function getPeerClass() {
@@ -52,186 +47,70 @@ function getPeerClass() {
   return PeerClass;
 }
 
-export class Session {
-  constructor({ role, handlers = {} }) {
-    this.role = role;
+function isValidToken(value) {
+  return typeof value === 'string' && value.length >= 8 && value.length <= 160;
+}
+
+function sanitizeCapabilities(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  const maxBytes = Number(source.maxBytes);
+  return {
+    disk: Boolean(source.disk),
+    opfs: Boolean(source.opfs),
+    maxBytes: Number.isSafeInteger(maxBytes)
+      ? Math.max(0, Math.min(maxBytes, APP_CONFIG.maxFileSize))
+      : APP_CONFIG.memoryFallbackLimit,
+  };
+}
+
+function normalizeResume(value) {
+  if (!value || typeof value !== 'object') return null;
+  const jobId = typeof value.jobId === 'string' && value.jobId.length <= 160 ? value.jobId : null;
+  const written = Number(value.written);
+  if (!jobId || !Number.isSafeInteger(written) || written < 0) return null;
+  return { jobId, written };
+}
+
+function parseControl(data) {
+  if (typeof data !== 'string' || data.length > APP_CONFIG.maxControlLength) return null;
+  try {
+    const message = JSON.parse(data);
+    if (!message || typeof message !== 'object' || typeof message.type !== 'string') return null;
+    if (message.v !== undefined && message.v !== PROTOCOL_VERSION) return null;
+    return message;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sender-side room: one PeerJS ID, up to 10 approved receivers, multiple
+ * concurrent data connections. Each receiver is identified by a random token
+ * that survives reconnects.
+ */
+export class SenderRoom {
+  constructor({ code, key, handlers = {} }) {
+    this.code = code;
+    this.key = key;
+    this.roomId = APP_CONFIG.roomPrefix + code;
     this.handlers = handlers;
     this.peer = null;
-    this.conn = null;
-    this.dc = null;
-    this.code = null;
-    this.connOpen = false;
-    this.reconnectAttempts = 0;
-
-    this._ready = false;
-    this._destroyed = false;
-    this._closing = false;
-    this._peerStartup = null;
-    this._connectionDeferred = null;
-    this._reconnectTimer = null;
-    this._connectTimer = null;
-
-    this._onOnline = () => {
-      if (this._destroyed) return;
-      if (this._reconnectTimer) {
-        clearTimeout(this._reconnectTimer);
-        this._reconnectTimer = null;
-      }
-      this.reconnectAttempts = 0;
-      if (this.peer?.disconnected && !this.peer.destroyed) {
-        try {
-          this.peer.reconnect();
-        } catch {
-          this._scheduleReconnect();
-        }
-      }
-    };
-    window.addEventListener('online', this._onOnline);
+    this.connections = new Map();
+    this.receivers = new Map();
+    this.blockedTokens = new Set();
+    this.locked = false;
+    this.destroyed = false;
+    this._signalingTimer = null;
+    this._signalingAttempts = 0;
   }
 
-  async startSender() {
-    if (this._destroyed) throw new SessionError('canceled', 'Canceled.');
-    this.role = 'sender';
-
-    let lastError = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (this._destroyed) throw new SessionError('canceled', 'Canceled.');
-      const code = generateCode();
-      try {
-        await this._createPeer(APP_CONFIG.roomPrefix + code);
-        if (this._destroyed) throw new SessionError('canceled', 'Canceled.');
-        this.code = code;
-        this.handlers.onCode?.(code);
-        return code;
-      } catch (error) {
-        lastError = error;
-        if (error.code === 'unavailable-id' && attempt < 2) continue;
-        throw error;
-      }
-    }
-    throw lastError || new SessionError('unavailable-id', 'Could not reserve a room code. Please try again.');
+  async start() {
+    await this._createPeer();
+    return this;
   }
 
-  async startReceiver(code) {
-    if (this._destroyed) throw new SessionError('canceled', 'Canceled.');
-    if (!isValidCode(code)) {
-      throw new SessionError('invalid-code', `Enter a ${APP_CONFIG.codeLength}-digit code.`);
-    }
-    this.role = 'receiver';
-    this.code = code;
-
-    const peer = await this._createPeer(null);
-    if (this._destroyed) throw new SessionError('canceled', 'Canceled.');
-    if (!peer.open || peer.disconnected) {
-      throw new SessionError('network', 'The signaling server is not ready. Please try again.');
-    }
-
-    const deferred = this._createConnectionDeferred();
-    let conn = null;
-    const timer = setTimeout(() => {
-      this._settleConnection(new SessionError('timeout', 'Timed out connecting to the sender.'));
-      try {
-        conn?.close();
-      } catch {
-        // ignore
-      }
-    }, APP_CONFIG.connectTimeoutMs);
-    this._connectTimer = timer;
-
-    try {
-      conn = peer.connect(APP_CONFIG.roomPrefix + code, {
-        reliable: true,
-        serialization: 'raw',
-        metadata: { role: 'receiver' },
-      });
-    } catch (error) {
-      clearTimeout(timer);
-      this._connectTimer = null;
-      const normalized = normalizePeerError(error);
-      this._settleConnection(normalized);
-      throw normalized;
-    }
-
-    if (!conn) {
-      clearTimeout(timer);
-      this._connectTimer = null;
-      const error = new SessionError('connection-failed', 'Could not create the data connection.');
-      this._settleConnection(error);
-      throw error;
-    }
-
-    this._attachConnection(conn);
-
-    try {
-      await deferred.promise;
-    } finally {
-      clearTimeout(timer);
-      if (this._connectTimer === timer) this._connectTimer = null;
-    }
-
-    return conn;
-  }
-
-  send(data) {
-    if (!this.dc || this.dc.readyState !== 'open') {
-      throw new SessionError('not-open', 'The connection is not open.');
-    }
-    this.dc.send(data);
-  }
-
-  destroy() {
-    if (this._destroyed) return;
-    this._destroyed = true;
-    this._closing = true;
-    window.removeEventListener('online', this._onOnline);
-
-    if (this._reconnectTimer) {
-      clearTimeout(this._reconnectTimer);
-      this._reconnectTimer = null;
-    }
-    if (this._connectTimer) {
-      clearTimeout(this._connectTimer);
-      this._connectTimer = null;
-    }
-
-    const startup = this._peerStartup;
-    if (startup) {
-      startup.finish(new SessionError('canceled', 'Canceled.'));
-    }
-    this._settleConnection(new SessionError('canceled', 'Canceled.'));
-
-    const conn = this.conn;
-    this.conn = null;
-    this.dc = null;
-    if (conn) {
-      try {
-        conn.close();
-      } catch {
-        // ignore
-      }
-    }
-
-    const peer = this.peer;
-    this.peer = null;
-    if (peer) {
-      try {
-        peer.destroy();
-      } catch {
-        // ignore
-      }
-    }
-
-    this._ready = false;
-    this.connOpen = false;
-  }
-
-  _createPeer(id) {
+  _createPeer() {
     return new Promise((resolve, reject) => {
-      if (this._destroyed) {
-        reject(new SessionError('canceled', 'Canceled.'));
-        return;
-      }
-
       let PeerClass;
       try {
         PeerClass = getPeerClass();
@@ -239,250 +118,891 @@ export class Session {
         reject(error);
         return;
       }
-
       let peer;
       try {
-        peer = id
-          ? new PeerClass(id, APP_CONFIG.peer)
-          : new PeerClass(APP_CONFIG.peer);
+        peer = new PeerClass(this.roomId, APP_CONFIG.peer);
       } catch (error) {
         reject(new SessionError('peer-init', error?.message || 'Could not initialize PeerJS.'));
         return;
       }
-
       this.peer = peer;
       let settled = false;
-      let timer = null;
-
-      const finish = (error) => {
+      const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        this._peerStartup = null;
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
+        try {
+          peer.destroy();
+        } catch {
+          // ignore
         }
-        if (error) {
-          if (this.peer === peer) this.peer = null;
-          this._ready = false;
+        reject(new SessionError('timeout', 'Timed out connecting to the signaling server.'));
+      }, APP_CONFIG.peerOpenTimeoutMs);
+
+      peer.on('open', () => {
+        if (this.destroyed) return;
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          this._signalingAttempts = 0;
+          this.handlers.onSignaling?.('online');
+          resolve();
+          return;
+        }
+        this._signalingAttempts = 0;
+        this.handlers.onSignaling?.('online');
+      });
+
+      peer.on('connection', (conn) => this._handleIncomingConnection(conn));
+
+      peer.on('error', (error) => {
+        const normalized = normalizePeerError(error);
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
           try {
             peer.destroy();
           } catch {
             // ignore
           }
-          reject(error);
-        } else {
-          this._ready = true;
-          resolve(peer);
+          this.peer = null;
+          reject(normalized);
+          return;
         }
-      };
+        if (normalized.code === 'peer-unavailable') {
+          this.handlers.onError?.(normalized);
+          return;
+        }
+        this.handlers.onError?.(normalized);
+      });
 
-      this._peerStartup = { finish };
-      timer = setTimeout(() => {
-        finish(new SessionError('timeout', 'Timed out connecting to the signaling server.'));
+      peer.on('disconnected', () => {
+        if (this.destroyed) return;
+        this.handlers.onSignaling?.('offline');
+        this._scheduleSignalingReconnect();
+      });
+
+      peer.on('close', () => {
+        if (this.destroyed) return;
+        this.handlers.onSignaling?.('closed');
+      });
+    });
+  }
+
+  _scheduleSignalingReconnect() {
+    if (this.destroyed || this._signalingTimer) return;
+    if (!this.peer || this.peer.destroyed) {
+      this.handlers.onError?.(new SessionError('network', 'The signaling connection was lost. Please start over.'));
+      return;
+    }
+    if (this._signalingAttempts >= APP_CONFIG.reconnectMaxAttempts) {
+      this.handlers.onError?.(new SessionError('network', 'Could not reconnect to the signaling server. Please start over.'));
+      return;
+    }
+    const delay = Math.min(
+      APP_CONFIG.reconnectBaseDelayMs * 2 ** this._signalingAttempts,
+      APP_CONFIG.reconnectMaxDelayMs,
+    );
+    this._signalingAttempts += 1;
+    this._signalingTimer = setTimeout(() => {
+      this._signalingTimer = null;
+      if (this.destroyed || !this.peer || this.peer.destroyed) return;
+      try {
+        this.peer.reconnect();
+      } catch {
+        this._scheduleSignalingReconnect();
+      }
+    }, delay);
+  }
+
+  _handleIncomingConnection(conn) {
+    if (this.destroyed) {
+      try {
+        conn.close();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    const maxRawConnections = APP_CONFIG.maxReceivers + 2;
+    if (this.connections.size >= maxRawConnections) {
+      conn.on('open', () => {
+        this._sendConnectionMessage(conn, {
+          v: PROTOCOL_VERSION,
+          type: 'room-full',
+          message: `This room is full (${APP_CONFIG.maxReceivers} receivers).`,
+        });
+        setTimeout(() => conn.close(), 150);
+      });
+      return;
+    }
+
+    const entry = {
+      id: createId(),
+      conn,
+      dc: null,
+      token: null,
+      challenge: randomHex(32),
+      openedAt: Date.now(),
+      authTimer: null,
+      closed: false,
+    };
+    this.connections.set(entry.id, entry);
+
+    conn.on('open', () => {
+      if (this.destroyed || entry.closed) return;
+      entry.dc = conn.dataChannel;
+      if (!entry.dc) {
+        this._closeEntry(entry, 'no-datachannel');
+        return;
+      }
+      entry.dc.binaryType = 'arraybuffer';
+      entry.dc.bufferedAmountLowThreshold = APP_CONFIG.lowWaterMark;
+      this._sendConnectionMessage(entry.conn, {
+        v: PROTOCOL_VERSION,
+        type: 'challenge',
+        nonce: entry.challenge,
+      });
+      entry.authTimer = setTimeout(() => {
+        if (entry.token) return;
+        this._closeEntry(entry, 'auth-timeout');
+      }, APP_CONFIG.authTimeoutMs);
+    });
+
+    conn.on('data', (data) => {
+      if (typeof data !== 'string') return;
+      const message = parseControl(data);
+      if (!message) return;
+      if (message.type === 'hello') {
+        void this._handleHello(entry, message);
+        return;
+      }
+      if (entry.token && this.receivers.get(entry.token)?.status === 'approved') {
+        this.handlers.onData?.(entry.token, data);
+      }
+    });
+
+    conn.on('close', () => this._handleConnectionClosed(entry));
+    conn.on('error', () => this._handleConnectionClosed(entry));
+  }
+
+  async _handleHello(entry, message) {
+    if (this.destroyed || entry.closed) return;
+    if (!isValidToken(message.sessionToken)) {
+      this._declineEntry(entry, 'Invalid session.');
+      return;
+    }
+    if (entry.authTimer) {
+      clearTimeout(entry.authTimer);
+      entry.authTimer = null;
+    }
+
+    const token = message.sessionToken;
+    const existing = this.receivers.get(token);
+    if (existing?.blocked || this.blockedTokens.has(token)) {
+      this._declineEntry(entry, 'This receiver was removed from the room.');
+      return;
+    }
+
+    const name = normalizeReceiverName(message.name);
+    const capabilities = sanitizeCapabilities(message.capabilities);
+    const resume = normalizeResume(message.resume);
+    const wasApproved = Boolean(existing && (existing.status === 'approved' || existing.status === 'disconnected'));
+
+    if (entry.token && entry.token !== token) {
+      this._declineEntry(entry, 'This connection is already authenticated.');
+      return;
+    }
+
+    if (!existing && this.receivers.size >= APP_CONFIG.maxReceivers) {
+      this._sendConnectionMessage(entry.conn, {
+        v: PROTOCOL_VERSION,
+        type: 'room-full',
+        message: `This room is full (${APP_CONFIG.maxReceivers} receivers).`,
+      });
+      setTimeout(() => this._closeEntry(entry, 'room-full'), 150);
+      return;
+    }
+
+    if (this.locked && !existing) {
+      this._sendConnectionMessage(entry.conn, {
+        v: PROTOCOL_VERSION,
+        type: 'room-locked',
+        message: 'The sender locked this room.',
+      });
+      setTimeout(() => this._closeEntry(entry, 'room-locked'), 150);
+      return;
+    }
+
+    let authenticated = false;
+    if (typeof message.proof === 'string' && message.proof.length > 0) {
+      const expected = await hmacProof(this.key, entry.challenge);
+      authenticated = proofsMatch(message.proof, expected);
+      if (!authenticated) {
+        this._declineEntry(entry, 'Invalid room key. Ask the sender for a new QR code.');
+        return;
+      }
+    }
+
+    if (existing) {
+      if (existing.conn && existing.conn !== entry.conn) {
+        try {
+          existing.conn.close();
+        } catch {
+          // ignore
+        }
+      }
+      existing.conn = entry.conn;
+      existing.dc = entry.dc;
+      existing.connId = entry.id;
+      existing.name = name;
+      existing.capabilities = capabilities;
+      existing.authenticated = existing.authenticated || authenticated;
+      existing.status = wasApproved || authenticated ? 'approved' : 'pending';
+      existing.lastResume = resume;
+    } else {
+      const receiver = {
+        token,
+        connId: entry.id,
+        conn: entry.conn,
+        dc: entry.dc,
+        name,
+        capabilities,
+        authenticated,
+        status: authenticated ? 'approved' : 'pending',
+        blocked: false,
+        joinedAt: Date.now(),
+        lastResume: resume,
+      };
+      this.receivers.set(token, receiver);
+    }
+
+    entry.token = token;
+    const receiver = this.receivers.get(token);
+
+    if (receiver.status === 'pending') {
+      this.handlers.onReceiverPending?.(this._snapshot(receiver));
+      return;
+    }
+
+    this._sendApproved(receiver, resume);
+    this.handlers.onReceiverApproved?.(this._snapshot(receiver), resume);
+  }
+
+  _sendApproved(receiver, resume = null) {
+    this._sendConnectionMessage(receiver.conn, {
+      v: PROTOCOL_VERSION,
+      type: 'approved',
+      token: receiver.token,
+      name: receiver.name,
+      resume: resume || null,
+    });
+  }
+
+  _snapshot(receiver) {
+    return {
+      token: receiver.token,
+      name: receiver.name,
+      status: receiver.status,
+      authenticated: receiver.authenticated,
+      capabilities: receiver.capabilities,
+      connected: receiver.status === 'approved' && receiver.dc?.readyState === 'open',
+      lastResume: receiver.lastResume,
+    };
+  }
+
+  approve(token) {
+    const receiver = this.receivers.get(token);
+    if (!receiver || receiver.status !== 'pending') return;
+    receiver.status = 'approved';
+    this._sendApproved(receiver, receiver.lastResume);
+    this.handlers.onReceiverApproved?.(this._snapshot(receiver), receiver.lastResume);
+  }
+
+  decline(token, reason = 'The sender declined the connection.') {
+    const receiver = this.receivers.get(token);
+    if (!receiver) return;
+    receiver.blocked = true;
+    this.blockedTokens.add(token);
+    this._sendConnectionMessage(receiver.conn, {
+      v: PROTOCOL_VERSION,
+      type: 'declined',
+      message: String(reason).slice(0, 300),
+    });
+    setTimeout(() => {
+      try {
+        receiver.conn?.close();
+      } catch {
+        // ignore
+      }
+    }, 150);
+    this.receivers.delete(token);
+    this.handlers.onReceiverRemoved?.(token, reason);
+  }
+
+  revoke(token, reason = 'The sender removed this receiver.') {
+    const receiver = this.receivers.get(token);
+    if (!receiver) return;
+    receiver.blocked = true;
+    this.blockedTokens.add(token);
+    this._sendConnectionMessage(receiver.conn, {
+      v: PROTOCOL_VERSION,
+      type: 'revoked',
+      message: String(reason).slice(0, 300),
+    });
+    setTimeout(() => {
+      try {
+        receiver.conn?.close();
+      } catch {
+        // ignore
+      }
+    }, 150);
+    this.receivers.delete(token);
+    this.handlers.onReceiverRemoved?.(token, reason);
+  }
+
+  setLocked(locked) {
+    this.locked = Boolean(locked);
+    this.handlers.onLockChanged?.(this.locked);
+    return this.locked;
+  }
+
+  send(token, data) {
+    const receiver = this.receivers.get(token);
+    if (!receiver || receiver.status !== 'approved') {
+      throw new SessionError('not-approved', 'The receiver is not connected.');
+    }
+    if (!receiver.dc || receiver.dc.readyState !== 'open') {
+      throw new SessionError('not-open', 'The receiver connection is not open.');
+    }
+    receiver.dc.send(data);
+  }
+
+  sendControl(token, message) {
+    this.send(token, JSON.stringify(message));
+  }
+
+  getReceivers() {
+    return Array.from(this.receivers.values(), (receiver) => this._snapshot(receiver));
+  }
+
+  getPending() {
+    return this.getReceivers().filter((receiver) => receiver.status === 'pending');
+  }
+
+  getApproved() {
+    return this.getReceivers().filter((receiver) => receiver.status === 'approved');
+  }
+
+  getDataChannel(token) {
+    const receiver = this.receivers.get(token);
+    if (!receiver || receiver.status !== 'approved') return null;
+    return receiver.dc?.readyState === 'open' ? receiver.dc : null;
+  }
+
+  _handleConnectionClosed(entry) {
+    if (entry.closed) return;
+    entry.closed = true;
+    if (entry.authTimer) {
+      clearTimeout(entry.authTimer);
+      entry.authTimer = null;
+    }
+    this.connections.delete(entry.id);
+    if (!entry.token) return;
+    const receiver = this.receivers.get(entry.token);
+    if (!receiver || receiver.connId !== entry.id) return;
+    if (receiver.status === 'pending') {
+      this.receivers.delete(entry.token);
+      this.handlers.onReceiverRemoved?.(entry.token, 'Disconnected before approval.');
+      return;
+    }
+    receiver.status = 'disconnected';
+    receiver.conn = null;
+    receiver.dc = null;
+    this.handlers.onReceiverDisconnected?.(this._snapshot(receiver));
+  }
+
+  _closeEntry(entry, reason) {
+    if (entry.closed) return;
+    this._handleConnectionClosed(entry);
+    try {
+      entry.conn?.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  _declineEntry(entry, message) {
+    this._sendConnectionMessage(entry.conn, {
+      v: PROTOCOL_VERSION,
+      type: 'declined',
+      message,
+    });
+    setTimeout(() => this._closeEntry(entry, 'declined'), 150);
+  }
+
+  _sendConnectionMessage(conn, message) {
+    try {
+      conn.send(JSON.stringify(message));
+    } catch {
+      // The connection may not be open; the close handler will clean up.
+    }
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    if (this._signalingTimer) {
+      clearTimeout(this._signalingTimer);
+      this._signalingTimer = null;
+    }
+    for (const entry of this.connections.values()) {
+      entry.closed = true;
+      if (entry.authTimer) clearTimeout(entry.authTimer);
+      try {
+        entry.conn?.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.connections.clear();
+    this.receivers.clear();
+    const peer = this.peer;
+    this.peer = null;
+    try {
+      peer?.destroy();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Receiver-side link to a sender room. It authenticates with the QR secret when
+ * available, waits for approval, and reconnects automatically after a drop.
+ */
+export class ReceiverLink {
+  constructor({ code, key, name, handlers = {} }) {
+    if (!isValidCode(code)) throw new SessionError('invalid-code', 'Enter a valid room code.');
+    this.code = code;
+    this.key = key || null;
+    this.name = normalizeReceiverName(name);
+    this.handlers = handlers;
+    this.roomId = APP_CONFIG.roomPrefix + code;
+    this.sessionToken = randomToken();
+    this.peer = null;
+    this.conn = null;
+    this.dc = null;
+    this.challenge = null;
+    this.status = 'idle';
+    this.destroyed = false;
+    this.fatal = false;
+    this.approved = false;
+    this.reconnectAttempts = 0;
+    this._reconnectTimer = null;
+    this._challengeTimer = null;
+    this._connectTimer = null;
+    this._signalingTimer = null;
+    this._connecting = false;
+  }
+
+  async start() {
+    await this._connect({ initial: true });
+    return this;
+  }
+
+  async _connect({ initial = false } = {}) {
+    if (this.destroyed || this.fatal) return;
+    if (this._connecting) return;
+    this._connecting = true;
+    this.status = initial ? 'connecting' : 'reconnecting';
+    this.handlers.onStatus?.(this.status, { attempt: this.reconnectAttempts });
+
+    this._cleanupPeer();
+
+    try {
+      const peer = await this._createPeer();
+      if (this.destroyed || this.fatal) return;
+      this.peer = peer;
+      await this._openConnection(peer);
+    } catch (error) {
+      const normalized = normalizePeerError(error);
+      this._connecting = false;
+      if (initial && !this.approved) {
+        this.status = 'error';
+        this.handlers.onStatus?.('error', { error: normalized });
+        throw normalized;
+      }
+      if (normalized.code === 'peer-unavailable' || normalized.code === 'network' || normalized.code === 'timeout') {
+        this._scheduleReconnect(normalized);
+        return;
+      }
+      this.status = 'error';
+      this.handlers.onStatus?.('error', { error: normalized });
+      return;
+    }
+    this._connecting = false;
+  }
+
+  _createPeer() {
+    return new Promise((resolve, reject) => {
+      let PeerClass;
+      try {
+        PeerClass = getPeerClass();
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      let peer;
+      try {
+        peer = new PeerClass(APP_CONFIG.peer);
+      } catch (error) {
+        reject(new SessionError('peer-init', error?.message || 'Could not initialize PeerJS.'));
+        return;
+      }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          peer.destroy();
+        } catch {
+          // ignore
+        }
+        reject(new SessionError('timeout', 'Timed out connecting to the signaling server.'));
       }, APP_CONFIG.peerOpenTimeoutMs);
 
       peer.on('open', () => {
-        if (peer !== this.peer) return;
+        if (this.destroyed) return;
         if (!settled) {
-          finish(null);
+          settled = true;
+          clearTimeout(timer);
+          resolve(peer);
+        }
+        this.handlers.onSignaling?.('online');
+      });
+
+      peer.on('error', (error) => {
+        const normalized = normalizePeerError(error);
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
+          reject(normalized);
           return;
         }
+        if (this.fatal || this.destroyed) return;
+        if (this._pendingConnectReject) {
+          this._pendingConnectReject(normalized);
+          return;
+        }
+        if (normalized.code === 'peer-unavailable') {
+          this._scheduleReconnect(normalized);
+          return;
+        }
+        if (normalized.code === 'network' || normalized.code === 'server-error' || normalized.code === 'socket-error') {
+          this.handlers.onSignaling?.('offline');
+          this._scheduleSignalingReconnect();
+          return;
+        }
+        this.handlers.onError?.(normalized);
+      });
+
+      peer.on('disconnected', () => {
+        if (this.fatal || this.destroyed) return;
+        this.handlers.onSignaling?.('offline');
+        this._scheduleSignalingReconnect();
+      });
+
+      peer.on('close', () => {
+        if (this.fatal || this.destroyed) return;
+        this._scheduleReconnect(new SessionError('closed', 'The peer connection closed.'));
+      });
+    });
+  }
+
+  _openConnection(peer) {
+    return new Promise((resolve, reject) => {
+      let conn;
+      try {
+        conn = peer.connect(this.roomId, {
+          reliable: true,
+          serialization: 'raw',
+          metadata: { role: 'receiver' },
+        });
+      } catch (error) {
+        reject(normalizePeerError(error));
+        return;
+      }
+      if (!conn) {
+        reject(new SessionError('connection-failed', 'Could not create the data connection.'));
+        return;
+      }
+
+      this.conn = conn;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this._connectTimer = null;
+        try {
+          conn.close();
+        } catch {
+          // ignore
+        }
+        reject(new SessionError('timeout', 'Timed out connecting to the sender.'));
+      }, APP_CONFIG.connectTimeoutMs);
+      this._connectTimer = timer;
+
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        this._pendingConnectReject = null;
+        clearTimeout(timer);
+        this._connectTimer = null;
+        if (error) reject(error);
+        else resolve();
+      };
+      this._pendingConnectReject = finish;
+
+      conn.on('open', () => {
+        if (this.destroyed || this.fatal) return;
+        this.dc = conn.dataChannel;
+        this.status = 'authenticating';
+        this.handlers.onStatus?.('authenticating');
+        this._waitForChallenge();
+        finish(null);
+      });
+
+      conn.on('data', (data) => {
+        void this._handleData(data).catch((error) => {
+          if (this.fatal || this.destroyed) return;
+          this.handlers.onError?.(normalizePeerError(error));
+          this._handleConnectionClosed(error?.message || 'The handshake failed.');
+        });
+      });
+      conn.on('close', () => this._handleConnectionClosed());
+      conn.on('error', (error) => {
+        if (!settled) finish(normalizePeerError(error));
+        else this._handleConnectionClosed();
+      });
+    });
+  }
+
+  _waitForChallenge() {
+    if (this._challengeTimer) clearTimeout(this._challengeTimer);
+    this._challengeTimer = setTimeout(() => {
+      if (this.status === 'authenticating') {
+        this._handleConnectionClosed('The sender did not answer the handshake.');
+      }
+    }, APP_CONFIG.authTimeoutMs);
+  }
+
+  async _handleData(data) {
+    if (this.destroyed) return;
+    if (typeof data === 'string') {
+      const message = parseControl(data);
+      if (!message) return;
+
+      if (message.type === 'challenge') {
+        await this._sendHello(message.nonce);
+        return;
+      }
+      if (message.type === 'approved') {
+        if (this._challengeTimer) clearTimeout(this._challengeTimer);
+        this._challengeTimer = null;
+        this.status = 'approved';
+        this.approved = true;
         this.reconnectAttempts = 0;
         if (this._reconnectTimer) {
           clearTimeout(this._reconnectTimer);
           this._reconnectTimer = null;
         }
-        this.handlers.onSignalingReconnected?.();
-      });
-
-      peer.on('error', (error) => {
-        if (peer !== this.peer) return;
-        const normalized = normalizePeerError(error);
-        if (!settled) {
-          finish(normalized);
-          return;
-        }
-        this._handlePeerError(normalized);
-      });
-
-      peer.on('disconnected', () => {
-        if (peer !== this.peer) return;
-        if (!settled) {
-          finish(new SessionError('network', 'Lost connection to the signaling server.'));
-          return;
-        }
-        this._handleSignalingDisconnected();
-      });
-
-      peer.on('close', () => {
-        if (peer !== this.peer) return;
-        if (!settled) {
-          finish(new SessionError('closed', 'The signaling connection closed.'));
-          return;
-        }
-        this._handlePeerClose();
-      });
-
-      peer.on('connection', (conn) => {
-        if (peer !== this.peer) return;
-        this._handleIncomingConnection(conn);
-      });
-    });
-  }
-
-  _handleIncomingConnection(conn) {
-    if (this.role !== 'sender') {
-      try {
-        conn.close();
-      } catch {
-        // ignore
-      }
-      return;
-    }
-
-    if (this.conn) {
-      // One receiver at a time.
-      try {
-        conn.close();
-      } catch {
-        // ignore
-      }
-      return;
-    }
-
-    this._attachConnection(conn);
-  }
-
-  _attachConnection(conn) {
-    this.conn = conn;
-    this.connOpen = false;
-
-    conn.on('open', () => {
-      if (this.conn !== conn) return;
-      this.connOpen = true;
-      const dc = conn.dataChannel;
-
-      if (!dc) {
-        const error = new SessionError('no-datachannel', 'The data channel could not be opened.');
-        const wasStartup = Boolean(this._connectionDeferred);
-        this._settleConnection(error);
-        if (!wasStartup) this.handlers.onConnectionError?.(error);
+        this.handlers.onApproved?.(message);
         return;
       }
-
-      this.dc = dc;
-      dc.binaryType = 'arraybuffer';
-      dc.bufferedAmountLowThreshold = APP_CONFIG.lowWaterMark;
-
-      this._settleConnection(null);
-      this.handlers.onConnection?.(dc, conn);
-    });
-
-    conn.on('data', (data) => {
-      if (this.conn !== conn) return;
+      if (message.type === 'declined') {
+        this._fatal(message.message || 'The sender declined the connection.');
+        return;
+      }
+      if (message.type === 'room-locked') {
+        this._fatal(message.message || 'The sender locked this room.');
+        return;
+      }
+      if (message.type === 'room-full') {
+        this._fatal(message.message || 'This room is full.');
+        return;
+      }
+      if (message.type === 'revoked') {
+        this._fatal(message.message || 'The sender removed you from the room.');
+        return;
+      }
       this.handlers.onData?.(data);
-    });
-
-    conn.on('close', () => {
-      if (this.conn !== conn) return;
-      const wasOpen = this.connOpen;
-      this.connOpen = false;
-      this.dc = null;
-      this.conn = null;
-      this._settleConnection(new SessionError('connection-closed', 'The connection closed.'));
-      if (wasOpen && !this._closing) this.handlers.onClose?.();
-    });
-
-    conn.on('error', (error) => {
-      if (this.conn !== conn) return;
-      const normalized = normalizeConnectionError(error);
-      const wasStartup = Boolean(this._connectionDeferred);
-      this._settleConnection(normalized);
-      if (!wasStartup) this.handlers.onConnectionError?.(normalized);
-    });
-  }
-
-  _createConnectionDeferred() {
-    let resolve;
-    let reject;
-    const promise = new Promise((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    this._connectionDeferred = { promise, resolve, reject, settled: false };
-    return this._connectionDeferred;
-  }
-
-  _settleConnection(error) {
-    const deferred = this._connectionDeferred;
-    if (!deferred || deferred.settled) return;
-    deferred.settled = true;
-    this._connectionDeferred = null;
-    if (error) deferred.reject(error);
-    else deferred.resolve();
-  }
-
-  _handlePeerError(error) {
-    if (this._destroyed) return;
-    if (this._connectionDeferred) {
-      this._settleConnection(error);
       return;
     }
-
-    if (
-      error.code === 'network' ||
-      error.code === 'server-error' ||
-      error.code === 'socket-error' ||
-      error.code === 'socket-closed'
-    ) {
-      this._handleSignalingDisconnected(error);
-      return;
-    }
-
-    this.handlers.onError?.(error);
+    this.handlers.onData?.(data);
   }
 
-  _handleSignalingDisconnected(error) {
-    if (this._destroyed) return;
-    this.handlers.onSignalingDisconnected?.(error);
-    this._scheduleReconnect();
-  }
-
-  _scheduleReconnect() {
-    if (this._destroyed || this._reconnectTimer) return;
-
-    if (!this.peer || this.peer.destroyed) {
-      this.handlers.onError?.(new SessionError('network', 'The signaling connection was lost. Please start over.'));
+  async _sendHello(nonce) {
+    if (typeof nonce !== 'string' || nonce.length > 200) {
+      this._fatal('The sender sent an invalid handshake.');
       return;
     }
+    this.challenge = nonce;
+    let proof = null;
+    if (this.key) {
+      try {
+        proof = await hmacProof(this.key, nonce);
+      } catch {
+        this._fatal('The room key could not be verified.');
+        return;
+      }
+    }
+    const capabilities = {
+      disk: typeof window.showSaveFilePicker === 'function',
+      opfs: Boolean(navigator.storage?.getDirectory),
+      maxBytes: typeof window.showSaveFilePicker === 'function'
+        ? APP_CONFIG.maxFileSize
+        : APP_CONFIG.memoryFallbackLimit,
+    };
+    try {
+      await this.handlers.prepareResume?.();
+    } catch {
+      // Resume preparation is best effort.
+    }
+    const resume = this.handlers.getResumeState?.() || null;
+    this.sendControl({
+      v: PROTOCOL_VERSION,
+      type: 'hello',
+      name: this.name,
+      sessionToken: this.sessionToken,
+      proof,
+      capabilities,
+      resume,
+    });
+    this.status = 'pending';
+    this.handlers.onStatus?.('pending');
+  }
 
+  _handleConnectionClosed(reason = 'The connection closed.') {
+    if (this.destroyed || this.fatal) return;
+    if (this._connectTimer) {
+      clearTimeout(this._connectTimer);
+      this._connectTimer = null;
+    }
+    if (this._challengeTimer) {
+      clearTimeout(this._challengeTimer);
+      this._challengeTimer = null;
+    }
+    this.dc = null;
+    this.conn = null;
+    if (this.status === 'approved' || this.approved) {
+      this.status = 'reconnecting';
+      this.handlers.onDisconnected?.(reason);
+    }
+    this._scheduleReconnect(new SessionError('connection-closed', reason));
+  }
+
+  _scheduleReconnect(error) {
+    if (this.destroyed || this.fatal || this._reconnectTimer) return;
     if (this.reconnectAttempts >= APP_CONFIG.reconnectMaxAttempts) {
-      this.handlers.onError?.(new SessionError('network', 'Could not reconnect to the signaling server. Please start over.'));
+      this.status = 'error';
+      this.handlers.onStatus?.('error', { error });
+      this.handlers.onReconnectFailed?.(error);
       return;
     }
-
-    const delay = Math.min(1000 * 2 ** this.reconnectAttempts, 30000);
+    const delay = Math.min(
+      APP_CONFIG.reconnectBaseDelayMs * 2 ** this.reconnectAttempts,
+      APP_CONFIG.reconnectMaxDelayMs,
+    );
     this.reconnectAttempts += 1;
-
+    this.status = 'reconnecting';
+    this.handlers.onStatus?.('reconnecting', { attempt: this.reconnectAttempts, delay });
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
-      if (this._destroyed || !this.peer || this.peer.destroyed) return;
-      if (!this.peer.disconnected) return;
-      try {
-        this.peer.reconnect();
-      } catch {
-        this._scheduleReconnect();
-      }
+      void this._connect({ initial: false });
     }, delay);
   }
 
-  _handlePeerClose() {
-    if (this._destroyed) return;
-    if (this._connectionDeferred) {
-      this._settleConnection(new SessionError('closed', 'The signaling connection closed.'));
-      return;
+  _scheduleSignalingReconnect() {
+    if (this.destroyed || this.fatal || this._signalingTimer) return;
+    if (!this.peer || this.peer.destroyed) return;
+    this._signalingTimer = setTimeout(() => {
+      this._signalingTimer = null;
+      if (this.destroyed || this.fatal || !this.peer || this.peer.destroyed) return;
+      try {
+        this.peer.reconnect();
+      } catch {
+        this._scheduleReconnect(new SessionError('network', 'The signaling connection was lost.'));
+      }
+    }, 1200);
+  }
+
+  _fatal(message) {
+    if (this.destroyed) return;
+    this.fatal = true;
+    this.status = 'error';
+    this.handlers.onFatal?.(new SessionError('declined', message));
+    this.destroy();
+  }
+
+  send(data) {
+    if (!this.dc || this.dc.readyState !== 'open') {
+      throw new SessionError('not-open', 'The sender connection is not open.');
     }
-    this.handlers.onPeerClose?.();
+    this.dc.send(data);
+  }
+
+  sendControl(message) {
+    this.send(JSON.stringify(message));
+  }
+
+  reconnectNow() {
+    if (this.destroyed || this.fatal) return;
+    this.reconnectAttempts = 0;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    void this._connect({ initial: false });
+  }
+
+  _cleanupPeer() {
+    this._pendingConnectReject = null;
+    if (this._connectTimer) {
+      clearTimeout(this._connectTimer);
+      this._connectTimer = null;
+    }
+    if (this.conn) {
+      try {
+        this.conn.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.conn = null;
+    this.dc = null;
+    const peer = this.peer;
+    this.peer = null;
+    try {
+      peer?.destroy();
+    } catch {
+      // ignore
+    }
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
+    if (this._signalingTimer) clearTimeout(this._signalingTimer);
+    if (this._challengeTimer) clearTimeout(this._challengeTimer);
+    if (this._connectTimer) clearTimeout(this._connectTimer);
+    this._cleanupPeer();
+    this.status = 'closed';
   }
 }

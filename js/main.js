@@ -1,17 +1,41 @@
-import { APP_CONFIG } from './config.js';
-import { Session } from './session.js';
-import { sendFile, FileReceiver, parseControl } from './transfer.js';
+import { APP_CONFIG, PROTOCOL_VERSION } from './config.js';
+import { SenderRoom, ReceiverLink } from './session.js';
 import {
-  isValidCode,
+  sendFileFromOffset,
+  TransferReceiver,
+  DiskWriter,
+  MemoryWriter,
+  parseControl,
+} from './transfer.js';
+import {
+  collectFromDrop,
+  collectFromFileList,
+  buildZipPackage,
+  cleanupOpfs,
+  removeOpfsFile,
+  canUseOpfs,
+  packageRootName,
+  PackageError,
+} from './zip.js';
+import {
+  buildJoinUrl,
+  clamp,
+  createId,
   formatBytes,
-  formatSpeed,
   formatEta,
   formatPercent,
+  formatSpeed,
+  generateCode,
+  generateSecret,
+  getFileKind,
+  getInitials,
+  isAbortError,
+  isValidCode,
+  parseJoinHash,
   sanitizeFileName,
   SpeedMeter,
-  createTransferId,
-  clamp,
 } from './utils.js';
+import { initEffects, setCursorSuppressed } from './effects.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -21,81 +45,131 @@ const dom = {
     sender: $('view-sender'),
     receiver: $('view-receiver'),
   },
-  btnSend: $('btn-send'),
-  btnReceive: $('btn-receive'),
-
-  senderBack: $('sender-back'),
-  senderReset: $('sender-reset'),
-  senderCode: $('sender-code'),
-  btnCopy: $('btn-copy'),
-  senderStatus: $('sender-status'),
-  filePickerLabel: $('file-picker-label'),
-  fileInput: $('file-input'),
-  fileInfo: $('file-info'),
-  fileName: $('file-name'),
-  fileSize: $('file-size'),
-  fileNote: $('file-note'),
-  btnSendFile: $('btn-send-file'),
-
-  receiverBack: $('receiver-back'),
-  receiverReset: $('receiver-reset'),
-  codeInput: $('code-input'),
-  btnConnect: $('btn-connect'),
-  receiverStatus: $('receiver-status'),
-
-  transferPanel: $('transfer-panel'),
-  transferRole: $('transfer-role'),
-  transferTitle: $('transfer-title'),
-  transferBadge: $('transfer-badge'),
-  progress: $('progress'),
-  progressPercent: $('progress-percent'),
-  progressBytes: $('progress-bytes'),
-  metricStatus: $('metric-status'),
-  metricSpeed: $('metric-speed'),
-  metricEta: $('metric-eta'),
-  metricRemaining: $('metric-remaining'),
-  downloadLink: $('download-link'),
-  transferHint: $('transfer-hint'),
-  transferReset: $('transfer-reset'),
-
   alert: $('alert'),
   alertMessage: $('alert-message'),
   alertAction: $('alert-action'),
   alertDismiss: $('alert-dismiss'),
+
+  btnSend: $('btn-send'),
+  btnReceive: $('btn-receive'),
+
+  btnSenderBack: $('btn-sender-back'),
+  senderSignal: $('sender-signal'),
+  senderCode: $('sender-code'),
+  btnCopyCode: $('btn-copy-code'),
+  btnCopyLink: $('btn-copy-link'),
+  btnShowQr: $('btn-show-qr'),
+  btnLock: $('btn-lock'),
+  receiverCount: $('receiver-count'),
+  pendingList: $('pending-list'),
+  receiverList: $('receiver-list'),
+  receiverEmpty: $('receiver-empty'),
+
+  dropzone: $('dropzone'),
+  btnPickFiles: $('btn-pick-files'),
+  btnPickFolder: $('btn-pick-folder'),
+  fileInput: $('file-input'),
+  folderInput: $('folder-input'),
+  dropNote: $('drop-note'),
+
+  packageSummary: $('package-summary'),
+  packageList: $('package-list'),
+  packageEmpty: $('package-empty'),
+  jobSummary: $('job-summary'),
+  jobList: $('job-list'),
+  jobEmpty: $('job-empty'),
+  sendSummary: $('send-summary'),
+  btnSendSelected: $('btn-send-selected'),
+
+  btnReceiverBack: $('btn-receiver-back'),
+  receiverSignal: $('receiver-signal'),
+  joinPanel: $('join-panel'),
+  codeInput: $('code-input'),
+  receiverName: $('receiver-name'),
+  btnConnect: $('btn-connect'),
+  receiverStatus: $('receiver-status'),
+  receiverAuthBadge: $('receiver-auth-badge'),
+  receiverRoom: $('receiver-room'),
+  receiverRoomCode: $('receiver-room-code'),
+  receiverRoomStatus: $('receiver-room-status'),
+  btnReceiverLeave: $('btn-receiver-leave'),
+  receiverWaiting: $('receiver-waiting'),
+  offerPanel: $('offer-panel'),
+  offerName: $('offer-name'),
+  offerSize: $('offer-size'),
+  offerMeta: $('offer-meta'),
+  offerHint: $('offer-hint'),
+  btnAcceptDisk: $('btn-accept-disk'),
+  btnAcceptMemory: $('btn-accept-memory'),
+  btnDeclineOffer: $('btn-decline-offer'),
+
+  receiverTransfer: $('receiver-transfer'),
+  rtRole: $('rt-role'),
+  rtName: $('rt-name'),
+  rtBadge: $('rt-badge'),
+  rtProgress: $('rt-progress'),
+  rtPercent: $('rt-percent'),
+  rtBytes: $('rt-bytes'),
+  rtStatus: $('rt-status'),
+  rtSpeed: $('rt-speed'),
+  rtEta: $('rt-eta'),
+  rtRemaining: $('rt-remaining'),
+  rtHint: $('rt-hint'),
+  btnCancelReceive: $('btn-cancel-receive'),
+  rtDownload: $('rt-download'),
+
+  receivedSummary: $('received-summary'),
+  receivedList: $('received-list'),
+  receivedEmpty: $('received-empty'),
+
+  qrDialog: $('qr-dialog'),
+  qrContainer: $('qr-container'),
+  qrCode: $('qr-code'),
+  qrLink: $('qr-link'),
+  btnCloseQr: $('btn-close-qr'),
+  btnCopyQrLink: $('btn-copy-qr-link'),
+  btnShareLink: $('btn-share-link'),
 };
 
 const state = {
   view: 'landing',
-  phase: 'idle',
   role: null,
+  phase: 'idle',
   code: null,
-  session: null,
-  file: null,
-  transfer: null,
-  receiver: null,
-  abortController: null,
-  speedMeter: new SpeedMeter(),
-  ticker: null,
-  completeTimer: null,
-  copyTimer: null,
+  key: null,
+  inviteCode: null,
+  inviteKey: null,
+  room: null,
+  link: null,
+  packages: [],
+  receivers: [],
+  jobs: [],
+  activeJobs: 0,
+  selectedPackageIds: new Set(),
+  selectedReceiverTokens: new Set(),
+  receiverSelectionTouched: new Set(),
+  buildChain: Promise.resolve(),
+  buildGeneration: 0,
+  currentOffer: null,
+  currentTransfer: null,
+  receiveSpeed: new SpeedMeter(),
+  receiveProgress: null,
+  resumeInfo: null,
+  interruptPromise: null,
+  receivedItems: [],
+  downloadUrl: null,
   alertTimer: null,
   alertAction: null,
   alertKey: null,
-  downloadUrl: null,
-  resetting: false,
+  copyTimer: null,
+  jobsFrame: null,
+  transferFrame: null,
+  qrOpen: false,
 };
 
-function setStatus(element, text, tone = 'idle') {
-  element.dataset.tone = tone;
-  const target = element.querySelector('.status-text');
-  if (target) target.textContent = text;
-}
-
-function setTransferStatus(badge, tone, metricText = badge) {
-  dom.transferBadge.textContent = badge;
-  dom.transferBadge.dataset.tone = tone;
-  dom.metricStatus.textContent = metricText;
-}
+/* ------------------------------------------------------------------ */
+/* UI helpers                                                         */
+/* ------------------------------------------------------------------ */
 
 function showView(name) {
   for (const [key, element] of Object.entries(dom.views)) {
@@ -105,16 +179,34 @@ function showView(name) {
   window.scrollTo({ top: 0, behavior: 'auto' });
 }
 
-function showAlert(message, { tone = 'error', actionLabel = '', onAction = null, autoHideMs = 0, key = null } = {}) {
+function setSignal(element, tone, text) {
+  element.dataset.tone = tone;
+  const label = element.querySelector('span:last-child');
+  if (label) label.textContent = text;
+}
+
+function setStatus(element, tone, text) {
+  element.dataset.tone = tone;
+  const label = element.querySelector('.status-text');
+  if (label) label.textContent = text;
+}
+
+function setBadge(element, text, variant = '') {
+  element.textContent = text;
+  element.className = `badge${variant ? ` badge-${variant}` : ''}`;
+}
+
+function showAlert(
+  message,
+  { tone = 'error', actionLabel = '', onAction = null, autoHideMs = 0, key = null } = {},
+) {
   clearTimeout(state.alertTimer);
   state.alertTimer = null;
   state.alertKey = key;
   state.alertAction = onAction;
-
   dom.alert.dataset.tone = tone;
   dom.alertMessage.textContent = message;
   dom.alert.hidden = false;
-
   if (actionLabel && onAction) {
     dom.alertAction.textContent = actionLabel;
     dom.alertAction.hidden = false;
@@ -122,9 +214,8 @@ function showAlert(message, { tone = 'error', actionLabel = '', onAction = null,
     dom.alertAction.hidden = true;
     dom.alertAction.textContent = '';
   }
-
   if (autoHideMs > 0) {
-    state.alertTimer = setTimeout(() => hideAlert(), autoHideMs);
+    state.alertTimer = setTimeout(() => hideAlert(key), autoHideMs);
   }
 }
 
@@ -139,1204 +230,1957 @@ function hideAlert(key = null) {
   dom.alertAction.textContent = '';
 }
 
-function setFilePickerEnabled(enabled) {
-  dom.fileInput.disabled = !enabled;
-  dom.filePickerLabel.classList.toggle('is-disabled', !enabled);
-  dom.filePickerLabel.setAttribute('aria-disabled', String(!enabled));
+function copyText(text) {
+  return new Promise((resolve) => {
+    if (navigator.clipboard?.writeText) {
+      Promise.race([
+        navigator.clipboard.writeText(text),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Clipboard timeout.')), 900)),
+      ])
+        .then(() => resolve(true))
+        .catch(() => resolve(fallbackCopy(text)));
+      return;
+    }
+    resolve(fallbackCopy(text));
+  });
+}
+
+function fallbackCopy(text) {
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    textarea.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function copyAndPulse(button, text, label = 'Copied') {
+  const ok = await copyText(text);
+  if (!ok) {
+    showAlert('Could not copy automatically. Select the text and copy it manually.', { tone: 'info', autoHideMs: 4000 });
+    return false;
+  }
+  const original = button.textContent;
+  button.textContent = label;
+  button.disabled = true;
+  setTimeout(() => {
+    button.textContent = original;
+    button.disabled = false;
+  }, 1400);
+  return true;
+}
+
+function makeEl(tag, className = '', text = '') {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text) element.textContent = text;
+  return element;
+}
+
+function formatPackageKind(packageInfo) {
+  if (packageInfo.isZip) return 'ZIP';
+  const kind = getFileKind(packageInfo.name);
+  return kind === 'file' ? 'FILE' : kind.toUpperCase();
+}
+
+/* ------------------------------------------------------------------ */
+/* Sender rendering                                                   */
+/* ------------------------------------------------------------------ */
+
+function findReceiver(token) {
+  return state.receivers.find((receiver) => receiver.token === token) || null;
+}
+
+function findPackage(id) {
+  return state.packages.find((packageInfo) => packageInfo.id === id) || null;
+}
+
+function findJob(id) {
+  return state.jobs.find((job) => job.id === id) || null;
+}
+
+function updateReceiver(snapshot) {
+  const index = state.receivers.findIndex((receiver) => receiver.token === snapshot.token);
+  if (index >= 0) state.receivers[index] = { ...state.receivers[index], ...snapshot };
+  else state.receivers.push({ ...snapshot });
+}
+
+function removeReceiver(token) {
+  state.receivers = state.receivers.filter((receiver) => receiver.token !== token);
+  state.selectedReceiverTokens.delete(token);
+  state.receiverSelectionTouched.delete(token);
+}
+
+function renderSender() {
+  if (!dom.senderCode) return;
+  const code = state.code || '------';
+  dom.senderCode.textContent = code;
+  dom.btnCopyCode.disabled = !state.code;
+  dom.btnCopyLink.disabled = !state.code;
+  dom.btnShowQr.disabled = !state.code;
+  const approved = state.receivers.filter((receiver) => receiver.status === 'approved');
+  const pending = state.receivers.filter((receiver) => receiver.status === 'pending');
+  dom.receiverCount.textContent = `${state.receivers.length} / ${APP_CONFIG.maxReceivers}`;
+  dom.btnLock.textContent = state.room?.locked ? 'Room locked' : 'Lock room';
+  dom.btnLock.setAttribute('aria-pressed', String(Boolean(state.room?.locked)));
+  renderPending(pending);
+  renderReceiverList(approved, state.receivers.filter((receiver) => receiver.status === 'disconnected'));
+  renderPackages();
+  renderJobs();
+  updateSendButton();
+}
+
+function renderPending(pending) {
+  dom.pendingList.replaceChildren();
+  dom.pendingList.hidden = pending.length === 0;
+  for (const receiver of pending) {
+    const row = makeEl('div', 'pending-row');
+    const copy = makeEl('div', 'pending-copy');
+    copy.append(
+      makeEl('strong', '', receiver.name),
+      makeEl('small', '', receiver.authenticated ? 'Private-key join' : 'Wants to join'),
+    );
+    const actions = makeEl('div', 'pending-actions');
+    const approve = makeEl('button', 'btn btn-primary btn-small', 'Approve');
+    approve.type = 'button';
+    approve.dataset.approve = receiver.token;
+    const decline = makeEl('button', 'btn btn-small', 'Decline');
+    decline.type = 'button';
+    decline.dataset.decline = receiver.token;
+    actions.append(approve, decline);
+    row.append(copy, actions);
+    dom.pendingList.append(row);
+  }
+}
+
+function renderReceiverList(approved, disconnected) {
+  dom.receiverList.replaceChildren();
+  const all = [...approved, ...disconnected];
+  dom.receiverEmpty.hidden = all.length > 0 || !dom.pendingList.hidden;
+  for (const receiver of all) {
+    const row = makeEl('div', `receiver-row${receiver.status === 'disconnected' ? ' is-disconnected' : ''}`);
+    const selectLabel = makeEl('label', 'receiver-select');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = state.selectedReceiverTokens.has(receiver.token);
+    checkbox.disabled = receiver.status !== 'approved';
+    checkbox.dataset.receiverSelect = receiver.token;
+    checkbox.setAttribute('aria-label', `Select ${receiver.name}`);
+    selectLabel.append(checkbox);
+
+    const avatar = makeEl('span', 'receiver-avatar', getInitials(receiver.name));
+    const main = makeEl('div', 'receiver-main');
+    main.append(
+      makeEl('span', 'receiver-name', receiver.name),
+      makeEl(
+        'span',
+        'receiver-sub',
+        receiver.status === 'disconnected'
+          ? 'Reconnecting…'
+          : receiver.capabilities?.maxBytes >= APP_CONFIG.maxFileSize
+            ? '5 GB capable'
+            : `${formatBytes(receiver.capabilities?.maxBytes || APP_CONFIG.memoryFallbackLimit)} limit`,
+      ),
+    );
+    const remove = makeEl('button', 'icon-btn receiver-remove', '×');
+    remove.type = 'button';
+    remove.dataset.removeReceiver = receiver.token;
+    remove.setAttribute('aria-label', `Remove ${receiver.name}`);
+    remove.title = 'Remove receiver';
+    row.append(selectLabel, avatar, main, remove);
+    dom.receiverList.append(row);
+  }
+}
+
+function renderPackages() {
+  dom.packageList.replaceChildren();
+  dom.packageEmpty.hidden = state.packages.length > 0;
+  const ready = state.packages.filter((packageInfo) => packageInfo.status === 'ready');
+  const preparing = state.packages.filter((packageInfo) => packageInfo.status === 'preparing');
+  dom.packageSummary.textContent = preparing.length
+    ? `${ready.length} ready · ${preparing.length} preparing`
+    : `${ready.length} ready`;
+
+  for (const packageInfo of state.packages) {
+    const row = makeEl('div', `package-row is-${packageInfo.status}`);
+    if (packageInfo.status === 'ready') {
+      const label = makeEl('label', 'package-select');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = state.selectedPackageIds.has(packageInfo.id);
+      checkbox.dataset.packageSelect = packageInfo.id;
+      checkbox.setAttribute('aria-label', `Select ${packageInfo.name}`);
+      label.append(checkbox);
+      row.append(label);
+    }
+
+    const icon = makeEl('span', 'package-icon', formatPackageKind(packageInfo));
+    const main = makeEl('div', 'package-main');
+    main.append(makeEl('span', 'package-name', packageInfo.name));
+    const meta = [];
+    meta.push(formatBytes(packageInfo.size || 0));
+    if (packageInfo.isZip) meta.push(`${packageInfo.fileCount || 0} files`);
+    if (packageInfo.status === 'preparing') meta.push('Preparing ZIP…');
+    if (packageInfo.status === 'error') meta.push('Build failed');
+    main.append(makeEl('span', 'package-meta', meta.join(' · ')));
+
+    if (packageInfo.status === 'preparing') {
+      const progress = document.createElement('progress');
+      progress.className = 'package-progress';
+      progress.max = 100;
+      progress.value = Math.round((packageInfo.progress || 0) * 100);
+      main.append(progress);
+    }
+    if (packageInfo.status === 'error') {
+      main.append(makeEl('span', 'package-meta', packageInfo.error || 'Could not build this package.'));
+    }
+    row.append(icon, main);
+
+    const actions = makeEl('div', 'package-actions');
+    const remove = makeEl('button', 'icon-btn package-remove', '×');
+    remove.type = 'button';
+    remove.dataset.removePackage = packageInfo.id;
+    remove.setAttribute('aria-label', `Remove ${packageInfo.name}`);
+    remove.title = 'Remove package';
+    remove.disabled = packageInfo.status === 'preparing';
+    actions.append(remove);
+    row.append(actions);
+    dom.packageList.append(row);
+  }
+}
+
+function renderJobs() {
+  dom.jobList.replaceChildren();
+  dom.jobEmpty.hidden = state.jobs.length > 0;
+  const active = state.jobs.filter((job) => ['offering', 'transferring', 'confirming'].includes(job.status)).length;
+  const queued = state.jobs.filter((job) => job.status === 'queued').length;
+  const done = state.jobs.filter((job) => job.status === 'done').length;
+  dom.jobSummary.textContent = state.jobs.length
+    ? `${active} active · ${queued} queued · ${done} done`
+    : 'Idle';
+
+  for (const job of state.jobs) {
+    const packageInfo = findPackage(job.packageId);
+    const receiver = findReceiver(job.receiverToken);
+    const row = makeEl(
+      'div',
+      `job-row${job.status === 'done' ? ' is-done' : ''}${job.status === 'failed' ? ' is-error' : ''}`,
+    );
+    const top = makeEl('div', 'job-top');
+    const copy = makeEl('div', 'job-copy');
+    copy.append(
+      makeEl('span', 'job-title', `${packageInfo?.name || 'Package'} → ${receiver?.name || job.receiverName || 'Receiver'}`),
+      makeEl('span', 'job-sub', jobSubLabel(job)),
+    );
+    const badge = makeEl('span', `badge job-status ${jobBadgeClass(job.status)}`, jobBadgeLabel(job.status));
+    top.append(copy, badge);
+
+    const progress = document.createElement('progress');
+    progress.className = 'progress';
+    progress.max = 100;
+    const percent = job.size > 0 ? clamp((job.acked / job.size) * 100, 0, 100) : job.status === 'done' ? 100 : 0;
+    progress.value = percent;
+    const bottom = makeEl('div', 'job-bottom');
+    const metrics = makeEl(
+      'span',
+      'job-metrics',
+      `${formatPercent(percent)} · ${formatBytes(job.acked)} / ${formatBytes(job.size)}${job.speed && job.status === 'transferring' ? ` · ${formatSpeed(job.speed.getSpeed())}` : ''}`,
+    );
+    const actions = makeEl('div', 'job-actions');
+    if (['queued', 'offering', 'transferring', 'confirming', 'interrupted'].includes(job.status)) {
+      const cancel = makeEl('button', 'btn btn-small btn-quiet', 'Cancel');
+      cancel.type = 'button';
+      cancel.dataset.cancelJob = job.id;
+      actions.append(cancel);
+    }
+    if (['failed', 'interrupted', 'canceled'].includes(job.status)) {
+      const retry = makeEl('button', 'btn btn-small', 'Retry');
+      retry.type = 'button';
+      retry.dataset.retryJob = job.id;
+      actions.append(retry);
+    }
+    bottom.append(metrics, actions);
+    row.append(top, progress, bottom);
+    if (job.error) {
+      const hint = makeEl('p', 'hint', job.error);
+      hint.dataset.tone = job.status === 'failed' ? 'error' : '';
+      row.append(hint);
+    }
+    dom.jobList.append(row);
+  }
+}
+
+function jobBadgeLabel(status) {
+  return {
+    queued: 'Queued',
+    offering: 'Offer',
+    transferring: 'Sending',
+    confirming: 'Confirm',
+    interrupted: 'Paused',
+    done: 'Done',
+    failed: 'Failed',
+    canceled: 'Canceled',
+  }[status] || status;
+}
+
+function jobBadgeClass(status) {
+  if (status === 'done') return 'badge-ok';
+  if (status === 'failed') return 'badge-danger';
+  if (status === 'interrupted' || status === 'canceled') return 'badge-warn';
+  if (status === 'transferring') return 'badge-accent';
+  return '';
+}
+
+function jobSubLabel(job) {
+  const packageInfo = findPackage(job.packageId);
+  if (job.status === 'queued') return 'Waiting for a transfer slot';
+  if (job.status === 'offering') return 'Waiting for the receiver to accept';
+  if (job.status === 'transferring') return `Sending ${formatPercent(job.size ? (job.acked / job.size) * 100 : 0)}`;
+  if (job.status === 'confirming') return 'Waiting for final confirmation';
+  if (job.status === 'interrupted') return 'Connection lost — waiting to resume';
+  if (job.status === 'done') return packageInfo ? `Delivered · ${formatBytes(packageInfo.size)}` : 'Delivered';
+  if (job.status === 'failed') return 'Transfer failed';
+  if (job.status === 'canceled') return 'Canceled';
+  return '';
+}
+
+function scheduleJobsRender() {
+  if (state.jobsFrame) return;
+  state.jobsFrame = requestAnimationFrame(() => {
+    state.jobsFrame = null;
+    renderJobs();
+  });
 }
 
 function updateSendButton() {
-  const file = state.file;
-  const canSend =
-    state.phase === 'connected' &&
-    Boolean(file) &&
-    file.size <= APP_CONFIG.maxFileSize &&
-    !state.abortController;
-  dom.btnSendFile.disabled = !canSend;
-}
-
-function stopTicker() {
-  if (state.ticker) {
-    clearInterval(state.ticker);
-    state.ticker = null;
-  }
-}
-
-function startTicker() {
-  stopTicker();
-  state.ticker = setInterval(updateTransferUI, 250);
-}
-
-function updateTransferUI() {
-  const transfer = state.transfer;
-  if (!transfer) return;
-
-  const total = transfer.size;
-  const isSender = state.role === 'sender';
-  let bytes = isSender ? transfer.ackedBytes : transfer.receivedBytes;
-  if (!Number.isFinite(bytes)) bytes = 0;
-  bytes = clamp(bytes, 0, total);
-
-  const percent = total > 0 ? (bytes / total) * 100 : state.phase === 'done' ? 100 : 0;
-  const remaining = Math.max(0, total - bytes);
-  const speed = state.phase === 'done' ? 0 : state.speedMeter.getSpeed();
-  const eta = speed > 0 ? remaining / speed : Number.NaN;
-
-  dom.progress.value = percent;
-  dom.progress.setAttribute(
-    'aria-valuetext',
-    `${formatPercent(percent)}, ${formatBytes(bytes)} of ${formatBytes(total)}`,
+  const packages = state.packages.filter(
+    (packageInfo) => packageInfo.status === 'ready' && state.selectedPackageIds.has(packageInfo.id),
   );
-  dom.progressPercent.textContent = formatPercent(percent);
-  dom.progressBytes.textContent = `${formatBytes(bytes)} / ${formatBytes(total)}`;
-  dom.metricSpeed.textContent = formatSpeed(speed);
-  dom.metricEta.textContent = remaining === 0 ? '0s' : formatEta(eta);
-  dom.metricRemaining.textContent = formatBytes(remaining);
+  const receivers = state.receivers.filter(
+    (receiver) =>
+      receiver.status === 'approved' &&
+      receiver.connected &&
+      state.selectedReceiverTokens.has(receiver.token),
+  );
+  const count = packages.length * receivers.length;
+  dom.btnSendSelected.disabled = count === 0;
+  dom.sendSummary.textContent = count
+    ? `${packages.length} package${packages.length === 1 ? '' : 's'} to ${receivers.length} receiver${receivers.length === 1 ? '' : 's'}`
+    : 'Select packages and receivers';
 }
 
-function showTransferPanel({ role, name, size }) {
-  dom.transferPanel.hidden = false;
-  dom.transferRole.textContent = role === 'sender' ? 'Sending' : 'Receiving';
-  dom.transferTitle.textContent = name;
-  dom.transferTitle.title = name;
-  dom.progress.value = 0;
-  dom.progressPercent.textContent = '0%';
-  dom.progressBytes.textContent = `0 B / ${formatBytes(size)}`;
-  dom.metricStatus.textContent = role === 'sender' ? 'Transferring' : 'Receiving';
-  dom.metricSpeed.textContent = '—';
-  dom.metricEta.textContent = '—';
-  dom.metricRemaining.textContent = formatBytes(size);
-  dom.downloadLink.hidden = true;
-  dom.downloadLink.removeAttribute('href');
-  dom.transferHint.hidden = true;
-  dom.transferHint.textContent = '';
-  dom.transferHint.dataset.tone = 'warn';
-  dom.transferReset.textContent = 'Cancel transfer';
-  dom.senderReset.hidden = true;
-  dom.receiverReset.hidden = true;
-  dom.transferPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+/* ------------------------------------------------------------------ */
+/* Sender flow                                                        */
+/* ------------------------------------------------------------------ */
+
+function makeSenderHandlers(room) {
+  return {
+    onSignaling(status) {
+      if (state.room !== room) return;
+      if (status === 'online') {
+        setSignal(dom.senderSignal, 'ok', 'Room live');
+        hideAlert('signaling');
+      } else if (status === 'offline') {
+        setSignal(dom.senderSignal, 'warn', 'Signaling offline');
+        showAlert('Signaling server disconnected. Existing transfers can continue.', {
+          tone: 'warning',
+          key: 'signaling',
+        });
+      } else if (status === 'closed') {
+        setSignal(dom.senderSignal, 'error', 'Room closed');
+      }
+    },
+    onReceiverPending(snapshot) {
+      if (state.room !== room) return;
+      updateReceiver(snapshot);
+      renderSender();
+    },
+    onReceiverApproved(snapshot, resume) {
+      if (state.room !== room) return;
+      updateReceiver(snapshot);
+      if (!state.receiverSelectionTouched.has(snapshot.token)) {
+        state.selectedReceiverTokens.add(snapshot.token);
+      }
+      if (resume?.jobId) {
+        handleResumeRequest(snapshot.token, resume);
+      }
+      renderSender();
+    },
+    onReceiverDisconnected(snapshot) {
+      if (state.room !== room) return;
+      updateReceiver(snapshot);
+      handleReceiverDisconnected(snapshot.token);
+      renderSender();
+    },
+    onReceiverRemoved(token, reason) {
+      if (state.room !== room) return;
+      removeReceiver(token);
+      for (const job of state.jobs) {
+        if (job.receiverToken === token && !['done', 'failed', 'canceled'].includes(job.status)) {
+          cancelJob(job, { notify: false, reason });
+        }
+      }
+      if (reason) showAlert(reason, { tone: 'info', autoHideMs: 4000 });
+      renderSender();
+    },
+    onLockChanged(locked) {
+      if (state.room !== room) return;
+      renderSender();
+      if (locked) showAlert('Room locked. New receivers cannot join.', { tone: 'info', autoHideMs: 4000 });
+    },
+    onData(token, data) {
+      if (state.room !== room) return;
+      handleSenderData(token, data);
+    },
+    onError(error) {
+      if (state.room !== room) return;
+      showAlert(error.message || 'The room reported an error.', { tone: 'error' });
+    },
+  };
 }
 
-function setTransferHint(message, tone = 'warn') {
-  dom.transferHint.textContent = message;
-  dom.transferHint.dataset.tone = tone;
-  dom.transferHint.hidden = !message;
-}
-
-function destroySessionWhenDrained(session) {
-  const dc = session.dc;
-  if (!dc || dc.readyState !== 'open') {
-    session.destroy();
+async function startSenderFlow() {
+  if (state.role === 'sender' && state.room) {
+    showView('sender');
     return;
   }
-
-  let finished = false;
-  let timer = null;
-
-  const finish = () => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(timer);
-    dc.removeEventListener('bufferedamountlow', onLow);
-    dc.removeEventListener('close', finish);
-    session.destroy();
-  };
-
-  const onLow = () => {
-    if (dc.readyState !== 'open' || dc.bufferedAmount <= 0) finish();
-  };
-
-  // A threshold of 0 makes bufferedamountlow fire only when everything queued,
-  // including the cancel control message, has left the channel.
-  dc.bufferedAmountLowThreshold = 0;
-  dc.addEventListener('bufferedamountlow', onLow);
-  dc.addEventListener('close', finish, { once: true });
-  timer = setTimeout(finish, APP_CONFIG.cancelFlushTimeoutMs);
-
-  if (dc.bufferedAmount <= 0) setTimeout(finish, 0);
-}
-
-function resetApp({ toLanding = true, notifyPeer = true } = {}) {
-  state.resetting = true;
-  stopTicker();
-  clearTimeout(state.completeTimer);
-  state.completeTimer = null;
-
-  if (state.abortController) {
-    state.abortController.abort();
-    state.abortController = null;
-  }
-
-  const activeTransfer = state.phase === 'transferring' || state.phase === 'finalizing';
-
-  if (notifyPeer && activeTransfer && state.role === 'sender' && state.transfer && state.session?.dc?.readyState === 'open') {
-    try {
-      state.session.send(
-        JSON.stringify({ v: 1, type: 'cancel', id: state.transfer.id, reason: 'Sender canceled the transfer.' }),
-      );
-    } catch {
-      // ignore
-    }
-  }
-
-  if (state.receiver) {
-    state.receiver.abort({
-      notify: notifyPeer && activeTransfer && state.role === 'receiver',
-      reason: 'Receiver canceled the transfer.',
-    });
-    state.receiver = null;
-  }
-
-  const session = state.session;
-  state.session = null;
-  if (session) {
-    if (notifyPeer && activeTransfer) {
-      // Let queued file data and the cancel message drain before closing.
-      destroySessionWhenDrained(session);
-    } else {
-      session.destroy();
-    }
-  }
-
-  if (state.downloadUrl) {
-    URL.revokeObjectURL(state.downloadUrl);
-    state.downloadUrl = null;
-  }
-
-  clearTimeout(state.copyTimer);
-  state.copyTimer = null;
-
-  state.phase = 'idle';
-  state.role = null;
-  state.code = null;
-  state.file = null;
-  state.transfer = null;
-  state.speedMeter.reset();
-
-  dom.fileInput.value = '';
-  dom.fileInput.disabled = false;
-  dom.filePickerLabel.classList.remove('is-disabled');
-  dom.filePickerLabel.setAttribute('aria-disabled', 'false');
-  dom.fileInfo.hidden = true;
-  dom.fileName.textContent = '';
-  dom.fileSize.textContent = '';
-  dom.fileNote.hidden = true;
-  dom.fileNote.textContent = '';
-  dom.fileNote.dataset.tone = 'warn';
-  dom.btnSendFile.disabled = true;
-
-  dom.senderCode.textContent = '------';
-  dom.senderCode.setAttribute('aria-label', 'Room code');
-  dom.btnCopy.disabled = true;
-  dom.btnCopy.textContent = 'Copy';
-  setStatus(dom.senderStatus, 'Connecting to the signaling server…', 'busy');
-  dom.senderReset.hidden = false;
-  dom.senderReset.textContent = 'Cancel';
-
-  dom.codeInput.value = '';
-  dom.codeInput.setAttribute('aria-invalid', 'false');
-  dom.codeInput.disabled = false;
-  dom.btnConnect.disabled = true;
-  dom.receiverReset.hidden = false;
-  dom.receiverReset.textContent = 'Back';
-  setStatus(dom.receiverStatus, 'Enter the code from the sender.', 'idle');
-
-  dom.transferPanel.hidden = true;
-  dom.transferRole.textContent = 'Transfer';
-  dom.transferTitle.textContent = 'file';
-  dom.transferTitle.removeAttribute('title');
-  dom.transferBadge.textContent = 'Transferring';
-  dom.transferBadge.dataset.tone = 'busy';
-  dom.progress.value = 0;
-  dom.progress.removeAttribute('aria-valuetext');
-  dom.progressPercent.textContent = '0%';
-  dom.progressBytes.textContent = '0 B / 0 B';
-  dom.metricStatus.textContent = '—';
-  dom.metricSpeed.textContent = '—';
-  dom.metricEta.textContent = '—';
-  dom.metricRemaining.textContent = '—';
-  dom.downloadLink.hidden = true;
-  dom.downloadLink.removeAttribute('href');
-  dom.downloadLink.removeAttribute('download');
-  dom.downloadLink.removeAttribute('title');
-  dom.downloadLink.textContent = 'Download file';
-  dom.transferHint.hidden = true;
-  dom.transferHint.textContent = '';
-  dom.transferHint.dataset.tone = 'warn';
-  dom.transferReset.textContent = 'Start over';
-
-  hideAlert();
-  state.resetting = false;
-
-  if (toLanding) {
-    showView('landing');
-    dom.btnSend.focus({ preventScroll: true });
-  }
-}
-
-function requestReset() {
-  const active = state.phase === 'transferring' || state.phase === 'finalizing';
-  if (active && !window.confirm('Cancel the current transfer?')) return;
-  resetApp();
-}
-
-async function copyCode() {
-  const code = state.code;
-  if (!code) return;
-
-  let copied = false;
-  try {
-    await Promise.race([
-      navigator.clipboard.writeText(code),
-      new Promise((_, reject) => {
-        setTimeout(() => reject(new Error('Clipboard write timed out.')), 800);
-      }),
-    ]);
-    copied = true;
-  } catch {
-    // Clipboard API may be unavailable, blocked, or slow on insecure origins.
-  }
-
-  if (!copied) {
-    let textarea = null;
-    try {
-      textarea = document.createElement('textarea');
-      textarea.value = code;
-      textarea.setAttribute('readonly', '');
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.append(textarea);
-      textarea.select();
-      copied = document.execCommand('copy');
-    } catch {
-      copied = false;
-    } finally {
-      textarea?.remove();
-    }
-  }
-
-  if (copied) {
-    dom.btnCopy.textContent = 'Copied';
-    clearTimeout(state.copyTimer);
-    state.copyTimer = setTimeout(() => {
-      dom.btnCopy.textContent = 'Copy';
-    }, 1500);
-  } else {
-    showAlert('Could not copy automatically. Select the code and copy it manually.', {
-      tone: 'info',
-      autoHideMs: 4000,
-    });
-  }
-}
-
-function onFileChange() {
-  const file = dom.fileInput.files?.[0] || null;
-  state.file = file;
-  dom.fileInfo.hidden = !file;
-  dom.fileNote.hidden = true;
-  dom.fileNote.textContent = '';
-
-  if (!file) {
-    dom.fileName.textContent = '';
-    dom.fileSize.textContent = '';
-    updateSendButton();
-    return;
-  }
-
-  dom.fileName.textContent = file.name;
-  dom.fileSize.textContent = formatBytes(file.size);
-
-  if (file.size > APP_CONFIG.maxFileSize) {
-    dom.fileNote.hidden = false;
-    dom.fileNote.dataset.tone = 'error';
-    dom.fileNote.textContent = `This file is larger than the ${APP_CONFIG.maxFileSize / (1024 * 1024 * 1024)} GB limit.`;
-  } else if (file.size > APP_CONFIG.largeFileWarning) {
-    dom.fileNote.hidden = false;
-    dom.fileNote.dataset.tone = 'warn';
-    dom.fileNote.textContent = 'Large file: keep both tabs open and in the foreground. On low-memory devices this may fail.';
-  }
-
-  updateSendButton();
-}
-
-function onCodeInput() {
-  const digits = dom.codeInput.value.replace(/\D/g, '').slice(0, APP_CONFIG.codeLength);
-  if (dom.codeInput.value !== digits) dom.codeInput.value = digits;
-  dom.codeInput.setAttribute('aria-invalid', 'false');
-
-  const busy = isBusy() || state.phase === 'connected';
-  dom.btnConnect.disabled = digits.length !== APP_CONFIG.codeLength || busy;
-}
-
-function showSignalingWarning() {
-  showAlert('Signaling server disconnected. Reconnecting… Existing transfers can continue.', {
-    tone: 'warning',
-    key: 'signaling',
-  });
-
-  if (state.role === 'sender' && state.phase === 'waiting') {
-    setStatus(dom.senderStatus, 'Signaling server disconnected. Reconnecting…', 'warn');
-  } else if (state.role === 'receiver' && state.phase === 'connected') {
-    setStatus(dom.receiverStatus, 'Signaling server disconnected. Reconnecting…', 'warn');
-  }
-}
-
-function hideSignalingWarning() {
-  hideAlert('signaling');
-  if (state.role === 'sender' && state.phase === 'waiting') {
-    setStatus(dom.senderStatus, 'Waiting for a receiver to connect…', 'busy');
-  } else if (state.role === 'receiver' && state.phase === 'connected') {
-    setStatus(dom.receiverStatus, 'Connected! Waiting for the sender to choose a file…', 'ok');
-  }
-}
-
-async function startSender() {
-  resetApp({ toLanding: false, notifyPeer: false });
-  showView('sender');
+  resetReceiverFlow({ toLanding: false });
   state.role = 'sender';
   state.phase = 'starting';
-  setStatus(dom.senderStatus, 'Connecting to the signaling server…', 'busy');
+  state.packages = [];
+  state.receivers = [];
+  state.jobs = [];
+  state.activeJobs = 0;
+  state.selectedPackageIds.clear();
+  state.selectedReceiverTokens.clear();
+  state.receiverSelectionTouched.clear();
+  state.buildGeneration += 1;
+  showView('sender');
+  renderSender();
+  setSignal(dom.senderSignal, 'busy', 'Connecting…');
   dom.senderCode.textContent = '------';
-  dom.btnCopy.disabled = true;
-  dom.btnSendFile.disabled = true;
-  dom.senderReset.hidden = false;
-  dom.senderReset.textContent = 'Cancel';
-  setFilePickerEnabled(true);
 
-  const session = new Session({
-    role: 'sender',
-    handlers: {
-      onCode: (code) => {
-        if (state.session !== session) return;
-        state.code = code;
-        dom.senderCode.textContent = code;
-        dom.senderCode.setAttribute('aria-label', `Room code ${code}`);
-        dom.btnCopy.disabled = false;
-        setStatus(dom.senderStatus, 'Waiting for a receiver to connect…', 'busy');
-      },
-      onConnection: (dc) => {
-        if (state.session !== session) return;
-        onSenderConnected(dc);
-      },
-      onData: (data) => {
-        if (state.session !== session) return;
-        onSenderData(data);
-      },
-      onClose: () => {
-        if (state.session !== session) return;
-        onSenderConnectionClosed();
-      },
-      onConnectionError: (error) => {
-        if (state.session !== session) return;
-        onSenderConnectionError(error);
-      },
-      onSignalingDisconnected: () => {
-        if (state.session !== session) return;
-        showSignalingWarning();
-      },
-      onSignalingReconnected: () => {
-        if (state.session !== session) return;
-        hideSignalingWarning();
-      },
-      onPeerClose: () => {
-        if (state.session !== session || state.phase === 'done') return;
-        if (state.phase === 'error') return;
-        if (state.transfer) {
-          failSenderTransfer('The signaling connection closed during the transfer.');
-          return;
-        }
-        state.phase = 'error';
-        setStatus(dom.senderStatus, 'The signaling connection closed.', 'error');
-        showAlert('The signaling connection closed. Start over to try again.', {
-          tone: 'error',
-          actionLabel: 'Start over',
-          onAction: () => resetApp(),
-        });
-      },
-      onError: (error) => {
-        if (state.session !== session) return;
-        onSessionError(error);
-      },
-    },
-  });
+  if (canUseOpfs()) {
+    void cleanupOpfs();
+  } else {
+    dom.dropNote.textContent = 'Folder ZIPs need browser storage. Single files still work.';
+  }
 
-  state.session = session;
-
-  try {
-    await session.startSender();
-    if (state.session !== session) return;
-    if (state.phase === 'starting') {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const code = generateCode();
+    const key = generateSecret();
+    const room = new SenderRoom({ code, key, handlers: {} });
+    room.handlers = makeSenderHandlers(room);
+    state.room = room;
+    try {
+      await room.start();
+      if (state.room !== room) return;
+      state.code = code;
+      state.key = key;
       state.phase = 'waiting';
-      setStatus(dom.senderStatus, 'Waiting for a receiver to connect…', 'busy');
+      state.inviteCode = code;
+      state.inviteKey = key;
+      setSignal(dom.senderSignal, 'ok', 'Room live');
+      renderSender();
+      return;
+    } catch (error) {
+      room.destroy();
+      if (state.room === room) state.room = null;
+      if (error.code === 'unavailable-id' && attempt < 2) continue;
+      state.phase = 'error';
+      setSignal(dom.senderSignal, 'error', 'Could not start');
+      showAlert(error.message || 'Could not start the room.', {
+        tone: 'error',
+        actionLabel: 'Try again',
+        onAction: () => void startSenderFlow(),
+      });
+      return;
     }
-  } catch (error) {
-    if (state.session !== session || error.code === 'canceled') return;
-    state.phase = 'error';
-    setStatus(dom.senderStatus, error.message, 'error');
-    showAlert(error.message, {
-      tone: 'error',
-      actionLabel: 'Try again',
-      onAction: () => startSender(),
-    });
   }
 }
 
-function onSenderConnected() {
-  state.phase = 'connected';
-  hideAlert('signaling');
-  setStatus(dom.senderStatus, 'Receiver connected. Choose a file to send.', 'ok');
-  setFilePickerEnabled(true);
-  updateSendButton();
+function updateLock() {
+  if (!state.room) return;
+  state.room.setLocked(!state.room.locked);
+  renderSender();
 }
 
-function onSenderData(data) {
-  if (state.role !== 'sender') return;
+function showQr() {
+  if (!state.code || !state.key) return;
+  const url = buildJoinUrl(state.code, state.key);
+  dom.qrCode.textContent = state.code;
+  dom.qrLink.value = url;
+  dom.qrContainer.replaceChildren();
+  try {
+    if (typeof window.qrcode === 'function') {
+      const qr = window.qrcode(0, APP_CONFIG.qrErrorCorrection);
+      qr.addData(url);
+      qr.make();
+      dom.qrContainer.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
+    } else {
+      dom.qrContainer.append(makeEl('p', 'fine', 'QR library failed to load. Use the link below.'));
+    }
+  } catch {
+    dom.qrContainer.append(makeEl('p', 'fine', 'Could not render the QR. Use the link below.'));
+  }
+  dom.btnShareLink.hidden = typeof navigator.share !== 'function';
+  if (typeof dom.qrDialog.showModal === 'function') {
+    if (!dom.qrDialog.open) dom.qrDialog.showModal();
+  } else {
+    dom.qrDialog.setAttribute('open', '');
+  }
+  setCursorSuppressed(true);
+  state.qrOpen = true;
+}
+
+function closeQr() {
+  state.qrOpen = false;
+  setCursorSuppressed(false);
+  if (typeof dom.qrDialog.close === 'function') dom.qrDialog.close();
+  else dom.qrDialog.removeAttribute('open');
+}
+
+async function shareQrLink() {
+  if (!state.code || !state.key) return;
+  const url = buildJoinUrl(state.code, state.key);
+  if (typeof navigator.share === 'function') {
+    try {
+      await navigator.share({
+        title: 'P2P Drop',
+        text: `Join my P2P Drop room ${state.code}`,
+        url,
+      });
+      return;
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
+    }
+  }
+  await copyAndPulse(dom.btnCopyQrLink, url, 'Copied');
+}
+
+/* ------------------------------------------------------------------ */
+/* Packages                                                           */
+/* ------------------------------------------------------------------ */
+
+function addPackageFromSelection(selection) {
+  if (!selection.files.length && !selection.emptyDirs.length) {
+    showAlert('That selection was empty.', { tone: 'info', autoHideMs: 3500 });
+    return;
+  }
+  const generation = state.buildGeneration;
+  const rawSingle =
+    selection.files.length === 1 &&
+    !selection.hasFolder &&
+    selection.emptyDirs.length === 0;
+
+  if (rawSingle) {
+    const entry = selection.files[0];
+    if (entry.file.size > APP_CONFIG.maxFileSize) {
+      showAlert(`Single packages are limited to ${formatBytes(APP_CONFIG.maxFileSize)}.`, { tone: 'error' });
+      return;
+    }
+    const packageInfo = {
+      id: createId(),
+      name: sanitizeFileName(entry.file.name),
+      mime: entry.file.type || 'application/octet-stream',
+      size: entry.file.size,
+      file: entry.file,
+      isZip: false,
+      fileCount: 1,
+      sourceBytes: entry.file.size,
+      status: 'ready',
+      progress: 1,
+      opfsName: null,
+    };
+    state.packages.push(packageInfo);
+    state.selectedPackageIds.add(packageInfo.id);
+    renderSender();
+    if (selection.warnings.length) {
+      showAlert(`Skipped ${selection.warnings.length} unreadable item(s).`, { tone: 'info', autoHideMs: 4000 });
+    }
+    return;
+  }
+
+  const root = packageRootName(selection);
+  const placeholder = {
+    id: createId(),
+    name: `${sanitizeFileName(root.replace(/\.zip$/i, ''))}.zip`,
+    mime: 'application/zip',
+    size: 0,
+    file: null,
+    isZip: true,
+    fileCount: selection.files.length,
+    sourceBytes: selection.totalBytes,
+    status: 'preparing',
+    progress: 0,
+    opfsName: null,
+    error: null,
+  };
+  state.packages.push(placeholder);
+  renderSender();
+
+  state.buildChain = state.buildChain
+    .then(async () => {
+      if (state.buildGeneration !== generation) return;
+      const built = await buildZipPackage({
+        files: selection.files,
+        emptyDirs: selection.emptyDirs,
+        name: root.replace(/\.zip$/i, ''),
+        onProgress: ({ readBytes, totalBytes }) => {
+          if (state.buildGeneration !== generation) return;
+          const index = state.packages.findIndex((packageInfo) => packageInfo.id === placeholder.id);
+          if (index < 0) return;
+          state.packages[index].progress = totalBytes > 0 ? minRatio(readBytes / totalBytes) : 1;
+          renderPackages();
+        },
+      });
+      if (state.buildGeneration !== generation) {
+        await removeOpfsFile(built.opfsName);
+        return;
+      }
+      const index = state.packages.findIndex((packageInfo) => packageInfo.id === placeholder.id);
+      if (index < 0) {
+        await removeOpfsFile(built.opfsName);
+        return;
+      }
+      const packageInfo = {
+        ...built,
+        id: placeholder.id,
+        status: 'ready',
+        progress: 1,
+      };
+      state.packages[index] = packageInfo;
+      state.selectedPackageIds.add(packageInfo.id);
+      renderSender();
+      if (selection.warnings.length) {
+        showAlert(`Skipped ${selection.warnings.length} unreadable item(s).`, { tone: 'info', autoHideMs: 4000 });
+      }
+    })
+    .catch((error) => {
+      if (state.buildGeneration !== generation) return;
+      const index = state.packages.findIndex((packageInfo) => packageInfo.id === placeholder.id);
+      if (index >= 0) {
+        state.packages[index] = {
+          ...state.packages[index],
+          status: 'error',
+          error: error instanceof PackageError ? error.message : error?.message || 'Could not build the ZIP.',
+        };
+        renderSender();
+      }
+      showAlert(error?.message || 'Could not build the ZIP package.', { tone: 'error' });
+    });
+}
+
+function minRatio(value) {
+  return Math.max(0, Math.min(1, value));
+}
+
+async function removePackage(packageInfo) {
+  const active = state.jobs.some(
+    (job) =>
+      job.packageId === packageInfo.id &&
+      ['queued', 'offering', 'transferring', 'confirming', 'interrupted'].includes(job.status),
+  );
+  if (active) {
+    showAlert('Cancel or finish this package\'s transfers before removing it.', { tone: 'warning' });
+    return;
+  }
+  state.packages = state.packages.filter((item) => item.id !== packageInfo.id);
+  state.selectedPackageIds.delete(packageInfo.id);
+  state.jobs = state.jobs.filter((job) => job.packageId !== packageInfo.id);
+  if (packageInfo.opfsName) await removeOpfsFile(packageInfo.opfsName);
+  renderSender();
+}
+
+/* ------------------------------------------------------------------ */
+/* Sender jobs                                                        */
+/* ------------------------------------------------------------------ */
+
+function handleReceiverDisconnected(token) {
+  for (const job of state.jobs) {
+    if (job.receiverToken !== token) continue;
+    if (job.status === 'transferring') {
+      markJobInterrupted(job, 'Connection lost — waiting for the receiver to reconnect.');
+    } else if (job.status === 'offering') {
+      clearTimeout(job.offerTimer);
+      job.offerTimer = null;
+      job.status = 'interrupted';
+      job.offset = 0;
+      job.error = 'Receiver disconnected before accepting.';
+      state.activeJobs = Math.max(0, state.activeJobs - 1);
+    } else if (job.status === 'confirming') {
+      clearTimeout(job.completeTimer);
+      job.completeTimer = null;
+      job.status = 'failed';
+      job.error = 'Receiver disconnected before confirming the transfer.';
+      state.activeJobs = Math.max(0, state.activeJobs - 1);
+    }
+  }
+  scheduleJobsRender();
+  pumpJobs();
+}
+
+function handleResumeRequest(token, resume) {
+  const job = state.jobs.find(
+    (item) =>
+      item.id === resume.jobId &&
+      item.receiverToken === token &&
+      !['done', 'failed', 'canceled'].includes(item.status),
+  );
+  if (!job) return;
+  if (['offering', 'transferring', 'confirming'].includes(job.status)) {
+    clearTimeout(job.offerTimer);
+    clearTimeout(job.completeTimer);
+    job.offerTimer = null;
+    job.completeTimer = null;
+    job.abortController?.abort();
+    job.abortController = null;
+    state.activeJobs = Math.max(0, state.activeJobs - 1);
+  }
+  const offset = clamp(resume.written, 0, job.size);
+  job.offset = offset;
+  job.acked = offset;
+  job.durable = offset;
+  job.sent = offset;
+  job.resumeOffset = offset;
+  job.status = 'queued';
+  job.error = null;
+  job.speed.reset();
+  job.speed.add(offset);
+  scheduleJobsRender();
+  pumpJobs();
+}
+
+function pumpJobs() {
+  if (!state.room || state.role !== 'sender') return;
+  let changed = false;
+  for (const job of state.jobs) {
+    if (state.activeJobs >= APP_CONFIG.maxActiveTransfers) break;
+    if (job.status !== 'queued') continue;
+    const receiver = findReceiver(job.receiverToken);
+    if (!receiver || receiver.status !== 'approved' || !receiver.connected) continue;
+    const receiverBusy = state.jobs.some(
+      (other) =>
+        other !== job &&
+        other.receiverToken === job.receiverToken &&
+        ['offering', 'transferring', 'confirming', 'interrupted'].includes(other.status),
+    );
+    if (receiverBusy) continue;
+    startJob(job);
+    changed = true;
+  }
+  if (changed) renderSender();
+}
+
+function startJob(job) {
+  const packageInfo = findPackage(job.packageId);
+  const receiver = findReceiver(job.receiverToken);
+  if (!packageInfo || packageInfo.status !== 'ready' || !receiver) {
+    failJob(job, 'The package or receiver is no longer available.');
+    return;
+  }
+  state.activeJobs += 1;
+  if (job.resumeOffset != null) {
+    job.status = 'transferring';
+    job.offset = job.resumeOffset;
+    job.resumeOffset = null;
+    void runTransfer(job, job.offset);
+    return;
+  }
+  job.status = 'offering';
+  job.error = null;
+  scheduleJobsRender();
+  try {
+    state.room.sendControl(receiver.token, {
+      v: PROTOCOL_VERSION,
+      type: 'offer',
+      jobId: job.id,
+      packageId: packageInfo.id,
+      name: packageInfo.name,
+      size: packageInfo.size,
+      mime: packageInfo.mime,
+      isZip: packageInfo.isZip,
+      fileCount: packageInfo.fileCount,
+    });
+    job.offerTimer = setTimeout(() => {
+      if (job.status !== 'offering') return;
+      failJob(job, 'The receiver did not respond to the offer.');
+    }, APP_CONFIG.offerTimeoutMs);
+  } catch (error) {
+    failJob(job, error.message || 'Could not offer the package.');
+  }
+}
+
+function handleSenderData(token, data) {
   const message = parseControl(data);
   if (!message) return;
+  const job = message.jobId ? findJob(message.jobId) : null;
+  if (!job || job.receiverToken !== token) return;
+
+  if (message.type === 'accept') {
+    if (job.status !== 'offering') return;
+    clearTimeout(job.offerTimer);
+    job.offerTimer = null;
+    const offset = Number(message.offset);
+    job.offset = Number.isSafeInteger(offset) ? clamp(offset, 0, job.size) : 0;
+    job.acked = job.offset;
+    job.durable = job.offset;
+    job.sent = job.offset;
+    job.speed.reset();
+    job.speed.add(job.offset);
+    job.status = 'transferring';
+    job.error = null;
+    scheduleJobsRender();
+    void runTransfer(job, job.offset);
+    return;
+  }
 
   if (message.type === 'ack') {
-    if (!state.transfer || message.id !== state.transfer.id) return;
-    if (state.phase !== 'transferring' && state.phase !== 'finalizing') return;
+    if (job.status !== 'transferring' && job.status !== 'confirming') return;
     const received = Number(message.received);
-    if (!Number.isFinite(received)) return;
-    const acked = clamp(Math.floor(received), 0, state.transfer.size);
-    if (acked > state.transfer.ackedBytes) {
-      state.transfer.ackedBytes = acked;
-      state.speedMeter.add(acked);
-      updateTransferUI();
+    const written = Number(message.written);
+    if (Number.isFinite(received)) {
+      const next = clamp(Math.floor(received), 0, job.size);
+      if (next >= job.acked) {
+        job.acked = next;
+        job.speed.add(next);
+      }
     }
+    if (Number.isFinite(written)) {
+      const nextWritten = clamp(Math.floor(written), 0, job.size);
+      if (nextWritten >= job.durable) job.durable = nextWritten;
+    }
+    scheduleJobsRender();
     return;
   }
 
   if (message.type === 'complete') {
-    if (!state.transfer || message.id !== state.transfer.id) return;
-    if (state.phase !== 'transferring' && state.phase !== 'finalizing') return;
     const received = Number(message.received);
-    if (Number.isFinite(received) && received < state.transfer.size) {
-      failSenderTransfer('The receiver confirmed an incomplete transfer.');
+    if (Number.isFinite(received) && received < job.size) {
+      failJob(job, 'The receiver confirmed an incomplete transfer.');
       return;
     }
-    completeSenderTransfer();
+    completeJob(job);
     return;
   }
 
   if (message.type === 'error') {
-    if (state.phase === 'done' || state.phase === 'error') return;
-    if (state.transfer && message.id && message.id !== state.transfer.id) return;
-    const text = String(message.message || 'The receiver reported an error.').slice(0, 300);
-    if (state.transfer) failSenderTransfer(text);
-    else showAlert(text, { tone: 'error', autoHideMs: 6000 });
+    failJob(job, String(message.message || 'The receiver reported an error.').slice(0, 300));
     return;
   }
 
   if (message.type === 'cancel') {
-    if (state.phase === 'done' || state.phase === 'error') return;
-    if (state.transfer && message.id && message.id !== state.transfer.id) return;
-    const text = String(message.reason || 'The receiver canceled the transfer.').slice(0, 300);
-    if (state.transfer) cancelSenderTransfer(text);
-    else showAlert(text, { tone: 'warning', autoHideMs: 6000 });
-  }
-}
-
-function completeSenderTransfer() {
-  if (!state.transfer || state.phase === 'done') return;
-
-  clearTimeout(state.completeTimer);
-  state.completeTimer = null;
-  hideAlert('complete-timeout');
-
-  state.phase = 'done';
-  state.transfer.ackedBytes = state.transfer.size;
-  stopTicker();
-  updateTransferUI();
-
-  setTransferStatus('Done', 'ok', 'Done');
-  dom.progress.value = 100;
-  dom.progressPercent.textContent = '100%';
-  dom.progressBytes.textContent = `${formatBytes(state.transfer.size)} / ${formatBytes(state.transfer.size)}`;
-  dom.metricSpeed.textContent = '—';
-  dom.metricEta.textContent = '0s';
-  dom.metricRemaining.textContent = '0 B';
-  dom.downloadLink.hidden = true;
-  setTransferHint('', 'warn');
-  dom.transferReset.textContent = 'Start over';
-  dom.senderReset.hidden = true;
-  dom.receiverReset.hidden = true;
-  setStatus(dom.senderStatus, 'File sent successfully.', 'ok');
-}
-
-function failSenderTransfer(message) {
-  const text = String(message || 'The transfer failed.').slice(0, 300);
-  if (state.abortController) state.abortController.abort();
-  stopTicker();
-  clearTimeout(state.completeTimer);
-  state.completeTimer = null;
-  hideAlert('complete-timeout');
-
-  state.phase = 'error';
-  setTransferStatus('Failed', 'error', 'Transfer failed');
-  setTransferHint(text, 'error');
-  dom.transferReset.textContent = 'Start over';
-  dom.downloadLink.hidden = true;
-  dom.senderReset.hidden = true;
-  dom.receiverReset.hidden = true;
-  setStatus(dom.senderStatus, 'Transfer failed.', 'error');
-  showAlert(text, {
-    tone: 'error',
-    actionLabel: 'Start over',
-    onAction: () => resetApp(),
-  });
-}
-
-function cancelSenderTransfer(message) {
-  const text = String(message || 'The receiver canceled the transfer.').slice(0, 300);
-  if (state.abortController) state.abortController.abort();
-  stopTicker();
-  clearTimeout(state.completeTimer);
-  state.completeTimer = null;
-  hideAlert('complete-timeout');
-
-  state.phase = 'error';
-  setTransferStatus('Canceled', 'warn', 'Transfer canceled');
-  setTransferHint(text, 'warn');
-  dom.transferReset.textContent = 'Start over';
-  dom.downloadLink.hidden = true;
-  dom.senderReset.hidden = true;
-  dom.receiverReset.hidden = true;
-  setStatus(dom.senderStatus, 'Transfer canceled.', 'warn');
-  showAlert(text, {
-    tone: 'warning',
-    actionLabel: 'Start over',
-    onAction: () => resetApp(),
-  });
-}
-
-function onSenderConnectionClosed() {
-  if (state.phase === 'done' || state.phase === 'error') return;
-
-  if (state.transfer && (state.phase === 'transferring' || state.phase === 'finalizing')) {
-    if (state.abortController) state.abortController.abort();
-    failSenderTransfer('The receiver disconnected during the transfer.');
+    cancelJob(job, { notify: false, reason: String(message.reason || 'The receiver canceled the transfer.') });
     return;
   }
 
-  state.phase = 'waiting';
-  state.transfer = null;
-  state.abortController = null;
-  stopTicker();
-  clearTimeout(state.completeTimer);
-  state.completeTimer = null;
-  dom.transferPanel.hidden = true;
-  dom.senderReset.hidden = false;
-  dom.receiverReset.hidden = false;
-  setFilePickerEnabled(true);
-  updateSendButton();
-  setStatus(dom.senderStatus, 'Receiver disconnected. Waiting for a new receiver…', 'busy');
-  showAlert('Receiver disconnected. Waiting for a new receiver…', { tone: 'info', autoHideMs: 4000 });
-}
-
-function onSenderConnectionError(error) {
-  if (state.phase === 'done' || state.phase === 'error') return;
-  if (state.transfer) {
-    failSenderTransfer(error.message);
-    return;
-  }
-  state.phase = 'waiting';
-  setFilePickerEnabled(true);
-  updateSendButton();
-  setStatus(dom.senderStatus, 'Connection error. Waiting for a new receiver…', 'warn');
-  showAlert(error.message, {
-    tone: 'warning',
-    actionLabel: 'Start over',
-    onAction: () => resetApp(),
-  });
-}
-
-function onSessionError(error) {
-  if (state.resetting || state.phase === 'done') return;
-
-  if (error.code === 'network' && (state.phase === 'transferring' || state.phase === 'finalizing')) {
-    showAlert('The signaling server is unavailable, but your transfer can continue.', {
-      tone: 'warning',
-      key: 'signaling',
-    });
-    return;
-  }
-
-  if (state.abortController) state.abortController.abort();
-  stopTicker();
-  clearTimeout(state.completeTimer);
-  state.completeTimer = null;
-  hideAlert('complete-timeout');
-  state.phase = 'error';
-
-  if (state.role === 'sender') {
-    setStatus(dom.senderStatus, error.message, 'error');
-    if (state.transfer) {
-      setTransferStatus('Failed', 'error', 'Transfer failed');
-      setTransferHint(error.message, 'error');
-      dom.transferReset.textContent = 'Start over';
-      dom.senderReset.hidden = true;
-      showAlert(error.message, {
-        tone: 'error',
-        actionLabel: 'Start over',
-        onAction: () => resetApp(),
-      });
-    } else {
-      showAlert(error.message, {
-        tone: 'error',
-        actionLabel: 'Try again',
-        onAction: () => startSender(),
-      });
-    }
-    return;
-  }
-
-  setStatus(dom.receiverStatus, error.message, 'error');
-  if (state.transfer) {
-    state.receiver?.abort({ notify: false });
-    setTransferStatus('Failed', 'error', 'Transfer failed');
-    setTransferHint(error.message, 'error');
-    dom.transferReset.textContent = 'Start over';
-    dom.downloadLink.hidden = true;
-    dom.receiverReset.hidden = true;
-    showAlert(error.message, {
-      tone: 'error',
-      actionLabel: 'Start over',
-      onAction: () => resetApp(),
-    });
-  } else {
-    dom.codeInput.disabled = false;
-    dom.btnConnect.disabled = !isValidCode(dom.codeInput.value);
-    dom.receiverReset.hidden = false;
-    dom.receiverReset.textContent = 'Back';
-    showAlert(error.message, {
-      tone: 'error',
-      actionLabel: 'Try again',
-      onAction: () => connectReceiver(),
-    });
+  if (message.type === 'decline') {
+    failJob(job, String(message.message || 'The receiver declined the package.').slice(0, 300));
   }
 }
 
-async function sendSelectedFile() {
-  if (state.role !== 'sender' || state.phase !== 'connected' || !state.file) return;
-
-  const session = state.session;
-  const dc = session?.dc;
-  if (!session || !dc || dc.readyState !== 'open') {
-    showAlert('The receiver is not connected. Wait for a receiver and try again.', {
-      tone: 'error',
-      autoHideMs: 6000,
-    });
+async function runTransfer(job, offset) {
+  const packageInfo = findPackage(job.packageId);
+  const receiver = findReceiver(job.receiverToken);
+  if (!packageInfo || !receiver) {
+    failJob(job, 'The package or receiver is no longer available.');
+    return;
+  }
+  const dc = state.room?.getDataChannel(job.receiverToken);
+  if (!dc) {
+    markJobInterrupted(job, 'Waiting for the receiver to reconnect.');
     return;
   }
 
-  const file = state.file;
-  if (file.size > APP_CONFIG.maxFileSize) {
-    showAlert(`Files are limited to ${APP_CONFIG.maxFileSize / (1024 * 1024 * 1024)} GB in this version.`, {
-      tone: 'error',
-    });
-    return;
-  }
-
-  const transfer = {
-    id: createTransferId(),
-    name: file.name,
-    size: file.size,
-    mime: file.type || 'application/octet-stream',
-    sentBytes: 0,
-    ackedBytes: 0,
-  };
-
-  state.transfer = transfer;
-  state.phase = 'transferring';
-  state.speedMeter.reset();
-  state.abortController = new AbortController();
-
-  showTransferPanel({ role: 'sender', name: file.name, size: file.size });
-  setTransferStatus('Sending', 'busy', 'Transferring');
-  startTicker();
-  setFilePickerEnabled(false);
-  dom.btnSendFile.disabled = true;
-  dom.senderReset.hidden = true;
-  dom.receiverReset.hidden = true;
-  setStatus(dom.senderStatus, 'Sending file…', 'busy');
+  job.status = 'transferring';
+  job.error = null;
+  job.offset = offset;
+  job.sent = offset;
+  job.speed.reset();
+  job.speed.add(offset);
+  job.abortController = new AbortController();
+  scheduleJobsRender();
 
   try {
-    await sendFile({
+    await sendFileFromOffset({
       dc,
-      file,
-      transferId: transfer.id,
-      signal: state.abortController.signal,
+      file: packageInfo.file,
+      jobId: job.id,
+      name: packageInfo.name,
+      mime: packageInfo.mime,
+      offset,
+      signal: job.abortController.signal,
       onSent: (sent) => {
-        if (state.transfer === transfer) transfer.sentBytes = sent;
+        job.sent = sent;
+        scheduleJobsRender();
       },
     });
-
-    if (state.session !== session || state.transfer !== transfer) return;
-    if (state.phase === 'done' || state.phase === 'error') return;
-
-    state.phase = 'finalizing';
-    setTransferStatus('Confirming', 'busy', 'Waiting for receiver…');
-    dom.transferReset.textContent = 'Cancel transfer';
-
-    state.completeTimer = setTimeout(() => {
-      if (state.transfer !== transfer || state.phase !== 'finalizing') return;
-      setTransferStatus('Waiting', 'warn', 'Waiting for confirmation');
-      setTransferHint('The receiver has not confirmed yet. The file may still arrive; check the receiver tab.', 'warn');
-      showAlert('The receiver has not confirmed the transfer yet. Keep both tabs open.', {
-        tone: 'warning',
-        key: 'complete-timeout',
-      });
+    if (job.status === 'canceled' || job.status === 'failed') return;
+    job.status = 'confirming';
+    job.offset = job.size;
+    job.acked = Math.max(job.acked, job.size);
+    job.speed.add(job.size);
+    scheduleJobsRender();
+    clearTimeout(job.completeTimer);
+    job.completeTimer = setTimeout(() => {
+      if (job.status !== 'confirming') return;
+      failJob(job, 'The receiver did not confirm the package.');
     }, APP_CONFIG.completeTimeoutMs);
   } catch (error) {
-    if (state.session !== session || state.transfer !== transfer) return;
-    if (error?.name === 'AbortError' || error?.code === 'canceled') return;
-    failSenderTransfer(error?.message || 'The transfer failed.');
+    if (isAbortError(error)) return;
+    if (['closed', 'not-open', 'channel-error', 'send-failed'].includes(error?.code)) {
+      markJobInterrupted(job, 'Connection lost — waiting for the receiver to reconnect.');
+      return;
+    }
+    failJob(job, error?.message || 'The transfer failed.');
   }
 }
 
+function completeJob(job) {
+  if (job.status === 'done') return;
+  if (!['transferring', 'confirming'].includes(job.status)) return;
+  clearTimeout(job.offerTimer);
+  clearTimeout(job.completeTimer);
+  job.offerTimer = null;
+  job.completeTimer = null;
+  job.abortController = null;
+  if (['offering', 'transferring', 'confirming'].includes(job.status)) {
+    state.activeJobs = Math.max(0, state.activeJobs - 1);
+  }
+  job.status = 'done';
+  job.acked = job.size;
+  job.durable = job.size;
+  job.sent = job.size;
+  job.error = null;
+  scheduleJobsRender();
+  renderSender();
+  pumpJobs();
+}
 
-function startReceiverFlow() {
-  resetApp({ toLanding: false, notifyPeer: false });
-  showView('receiver');
+function markJobInterrupted(job, message) {
+  if (!['offering', 'transferring', 'confirming'].includes(job.status)) return;
+  clearTimeout(job.offerTimer);
+  clearTimeout(job.completeTimer);
+  job.offerTimer = null;
+  job.completeTimer = null;
+  job.abortController?.abort();
+  job.abortController = null;
+  state.activeJobs = Math.max(0, state.activeJobs - 1);
+  job.status = 'interrupted';
+  job.offset = job.durable || job.acked || 0;
+  job.error = message;
+  scheduleJobsRender();
+  renderSender();
+  pumpJobs();
+}
+
+function failJob(job, message) {
+  if (job.status === 'failed' || job.status === 'done') return;
+  clearTimeout(job.offerTimer);
+  clearTimeout(job.completeTimer);
+  job.offerTimer = null;
+  job.completeTimer = null;
+  job.abortController?.abort();
+  job.abortController = null;
+  if (['offering', 'transferring', 'confirming'].includes(job.status)) {
+    state.activeJobs = Math.max(0, state.activeJobs - 1);
+  }
+  job.status = 'failed';
+  job.error = String(message || 'Transfer failed.').slice(0, 300);
+  scheduleJobsRender();
+  showAlert(job.error, { tone: 'error' });
+  renderSender();
+  pumpJobs();
+}
+
+function cancelJob(job, { notify = true, reason = 'The sender canceled the transfer.' } = {}) {
+  if (job.status === 'done' || job.status === 'canceled') return;
+  clearTimeout(job.offerTimer);
+  clearTimeout(job.completeTimer);
+  job.offerTimer = null;
+  job.completeTimer = null;
+  job.abortController?.abort();
+  job.abortController = null;
+  if (['offering', 'transferring', 'confirming'].includes(job.status)) {
+    state.activeJobs = Math.max(0, state.activeJobs - 1);
+  }
+  if (notify && state.room) {
+    try {
+      state.room.sendControl(job.receiverToken, {
+        v: PROTOCOL_VERSION,
+        type: 'cancel',
+        jobId: job.id,
+        reason,
+      });
+    } catch {
+      // Receiver may already be gone.
+    }
+  }
+  job.status = 'canceled';
+  job.error = reason;
+  scheduleJobsRender();
+  renderSender();
+  pumpJobs();
+}
+
+function retryJob(job) {
+  if (!['failed', 'interrupted', 'canceled'].includes(job.status)) return;
+  const packageInfo = findPackage(job.packageId);
+  if (!packageInfo || packageInfo.status !== 'ready') {
+    showAlert('This package is no longer available.', { tone: 'warning' });
+    return;
+  }
+  job.status = 'queued';
+  job.offset = 0;
+  job.acked = 0;
+  job.durable = 0;
+  job.sent = 0;
+  job.resumeOffset = null;
+  job.error = null;
+  job.speed.reset();
+  scheduleJobsRender();
+  renderSender();
+  pumpJobs();
+}
+
+function sendSelected() {
+  if (!state.room) return;
+  const packages = state.packages.filter(
+    (packageInfo) => packageInfo.status === 'ready' && state.selectedPackageIds.has(packageInfo.id),
+  );
+  const receivers = state.receivers.filter(
+    (receiver) =>
+      receiver.status === 'approved' &&
+      receiver.connected &&
+      state.selectedReceiverTokens.has(receiver.token),
+  );
+  if (!packages.length || !receivers.length) return;
+
+  const skipped = [];
+  let added = 0;
+  for (const packageInfo of packages) {
+    for (const receiver of receivers) {
+      if (packageInfo.size > (receiver.capabilities?.maxBytes || APP_CONFIG.memoryFallbackLimit)) {
+        skipped.push(`${receiver.name} can only accept ${formatBytes(receiver.capabilities?.maxBytes || APP_CONFIG.memoryFallbackLimit)}`);
+        continue;
+      }
+      const duplicate = state.jobs.some(
+        (job) =>
+          job.packageId === packageInfo.id &&
+          job.receiverToken === receiver.token &&
+          !['failed', 'canceled'].includes(job.status),
+      );
+      if (duplicate) continue;
+      state.jobs.push({
+        id: createId(),
+        packageId: packageInfo.id,
+        receiverToken: receiver.token,
+        receiverName: receiver.name,
+        size: packageInfo.size,
+        status: 'queued',
+        offset: 0,
+        resumeOffset: null,
+        sent: 0,
+        acked: 0,
+        durable: 0,
+        error: null,
+        speed: new SpeedMeter(),
+        abortController: null,
+        offerTimer: null,
+        completeTimer: null,
+      });
+      added += 1;
+    }
+  }
+
+  state.selectedPackageIds.clear();
+  renderSender();
+  if (skipped.length) {
+    showAlert(`${skipped.length} assignment(s) skipped: ${skipped[0]}`, { tone: 'warning', autoHideMs: 6000 });
+  }
+  if (added > 0) {
+    showAlert(`Queued ${added} transfer${added === 1 ? '' : 's'}.`, { tone: 'info', autoHideMs: 3000 });
+    pumpJobs();
+  } else if (!skipped.length) {
+    showAlert('Already sent to those receivers.', { tone: 'info', autoHideMs: 3000 });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Receiver flow                                                      */
+/* ------------------------------------------------------------------ */
+
+function clearReceiverState() {
+  if (state.currentTransfer) {
+    void state.currentTransfer.discard();
+    state.currentTransfer = null;
+  }
+  state.currentOffer = null;
+  state.resumeInfo = null;
+  state.interruptPromise = null;
+  state.receiveSpeed.reset();
+  state.receiveProgress = null;
+  for (const item of state.receivedItems) {
+    if (item.url) URL.revokeObjectURL(item.url);
+  }
+  state.receivedItems = [];
+  if (state.downloadUrl) {
+    URL.revokeObjectURL(state.downloadUrl);
+    state.downloadUrl = null;
+  }
+  renderReceivedItems();
+}
+
+function startReceiverFlow({ code = '', key = null, autoConnect = false } = {}) {
+  if (state.role === 'sender') {
+    resetSenderFlow({ toLanding: false });
+  }
+  if (state.role !== 'receiver' || !state.link) {
+    clearReceiverState();
+  }
   state.role = 'receiver';
   state.phase = 'idle';
+  state.code = code || null;
+  state.key = key || null;
+  state.inviteCode = code || null;
+  state.inviteKey = key || null;
+  showView('receiver');
+  dom.joinPanel.hidden = false;
+  dom.receiverRoom.hidden = true;
   dom.codeInput.disabled = false;
-  dom.codeInput.value = '';
-  dom.codeInput.setAttribute('aria-invalid', 'false');
-  dom.btnConnect.disabled = true;
-  dom.receiverReset.hidden = false;
-  dom.receiverReset.textContent = 'Back';
-  setStatus(dom.receiverStatus, 'Enter the code from the sender.', 'idle');
-  dom.codeInput.focus();
+  dom.codeInput.value = code || '';
+  dom.receiverName.disabled = false;
+  dom.btnConnect.disabled = !isValidCode(code || '');
+  setStatus(
+    dom.receiverStatus,
+    'idle',
+    key ? 'Private invite detected. Joining…' : 'Enter the code from the sender, or scan their QR.',
+  );
+  setSignal(dom.receiverSignal, 'idle', 'Not connected');
+  setBadge(
+    dom.receiverAuthBadge,
+    key ? 'Private key' : 'Approval required',
+    key ? 'accent' : '',
+  );
+  updateConnectButton();
+  if (code && autoConnect) {
+    setTimeout(() => void connectReceiver(), 120);
+  } else if (code) {
+    dom.codeInput.focus();
+  }
+}
+
+function updateConnectButton() {
+  if (state.role !== 'receiver') return;
+  const code = dom.codeInput.value.replace(/\D/g, '').slice(0, APP_CONFIG.codeLength);
+  if (dom.codeInput.value !== code) dom.codeInput.value = code;
+  dom.btnConnect.disabled = !isValidCode(code) || state.phase === 'joining' || state.phase === 'pending' || state.phase === 'approved';
 }
 
 async function connectReceiver() {
   if (state.role !== 'receiver') return;
-  if (isBusy() || state.phase === 'connected') return;
-
+  if (state.phase === 'joining' || state.phase === 'pending' || state.phase === 'approved') return;
   const code = dom.codeInput.value.trim();
   if (!isValidCode(code)) {
     dom.codeInput.setAttribute('aria-invalid', 'true');
-    setStatus(dom.receiverStatus, `Enter the ${APP_CONFIG.codeLength}-digit code.`, 'error');
+    setStatus(dom.receiverStatus, 'error', `Enter the ${APP_CONFIG.codeLength}-digit code.`);
     dom.codeInput.focus();
     return;
   }
-
-  if (state.session) {
-    const oldSession = state.session;
-    state.session = null;
-    oldSession.destroy();
-  }
-  if (state.receiver) {
-    state.receiver.abort({ notify: false });
-    state.receiver = null;
-  }
-
-  state.phase = 'connecting';
+  dom.codeInput.setAttribute('aria-invalid', 'false');
+  const key = state.inviteCode === code ? state.inviteKey : null;
   state.code = code;
+  state.key = key;
+  state.phase = 'joining';
   dom.codeInput.disabled = true;
+  dom.receiverName.disabled = true;
   dom.btnConnect.disabled = true;
-  dom.receiverReset.hidden = false;
-  dom.receiverReset.textContent = 'Cancel';
-  setStatus(dom.receiverStatus, 'Connecting to the sender…', 'busy');
-  hideAlert();
+  setStatus(dom.receiverStatus, 'busy', 'Connecting to the room…');
+  setSignal(dom.receiverSignal, 'busy', 'Connecting…');
+  setBadge(dom.receiverAuthBadge, key ? 'Private key' : 'Approval required', key ? 'accent' : '');
 
-  const session = new Session({
-    role: 'receiver',
-    handlers: {
-      onConnection: () => {
-        if (state.session !== session) return;
-        state.phase = 'connected';
-        setStatus(dom.receiverStatus, 'Connected! Waiting for the sender to choose a file…', 'ok');
-        dom.codeInput.disabled = true;
-        dom.btnConnect.disabled = true;
-        dom.receiverReset.hidden = false;
-        dom.receiverReset.textContent = 'Cancel';
-        if (!state.receiver) state.receiver = createFileReceiver(session);
-      },
-      onData: (data) => {
-        if (state.session !== session) return;
-        if (!state.receiver) state.receiver = createFileReceiver(session);
-        state.receiver.handleData(data).catch((error) => {
-          if (state.session !== session) return;
-          onReceiverError(error, session);
-        });
-      },
-      onClose: () => {
-        if (state.session !== session) return;
-        onReceiverConnectionClosed();
-      },
-      onConnectionError: (error) => {
-        if (state.session !== session) return;
-        onReceiverConnectionError(error);
-      },
-      onSignalingDisconnected: () => {
-        if (state.session !== session) return;
-        showSignalingWarning();
-      },
-      onSignalingReconnected: () => {
-        if (state.session !== session) return;
-        hideSignalingWarning();
-      },
-      onPeerClose: () => {
-        if (state.session !== session || state.phase === 'done' || state.phase === 'error') return;
-        onReceiverConnectionClosed();
-      },
-      onError: (error) => {
-        if (state.session !== session) return;
-        onSessionError(error);
-      },
-    },
+  if (state.link) state.link.destroy();
+  const link = new ReceiverLink({
+    code,
+    key,
+    name: dom.receiverName.value,
+    handlers: makeReceiverHandlers(() => link),
   });
-
-  state.session = session;
-
+  state.link = link;
   try {
-    await session.startReceiver(code);
-    if (state.session !== session || state.phase === 'error') return;
-    if (state.phase === 'connecting') {
-      state.phase = 'connected';
-      setStatus(dom.receiverStatus, 'Connected! Waiting for the sender to choose a file…', 'ok');
-      dom.codeInput.disabled = true;
-      dom.btnConnect.disabled = true;
-      dom.receiverReset.hidden = false;
-      dom.receiverReset.textContent = 'Cancel';
+    await link.start();
+    if (state.link !== link) return;
+    if (state.phase === 'joining') {
+      state.phase = 'pending';
+      setStatus(dom.receiverStatus, 'busy', 'Waiting for the sender to approve you…');
+      setSignal(dom.receiverSignal, 'busy', 'Waiting for approval');
     }
-    if (!state.receiver) state.receiver = createFileReceiver(session);
   } catch (error) {
-    if (state.session !== session || error.code === 'canceled') return;
-    state.phase = 'error';
-    setStatus(dom.receiverStatus, error.message, 'error');
+    if (state.link !== link) return;
+    state.phase = 'idle';
     dom.codeInput.disabled = false;
-    dom.btnConnect.disabled = !isValidCode(code);
-    dom.receiverReset.hidden = false;
-    dom.receiverReset.textContent = 'Back';
-    showAlert(error.message, {
+    dom.receiverName.disabled = false;
+    updateConnectButton();
+    setStatus(dom.receiverStatus, 'error', error.message || 'Could not connect.');
+    setSignal(dom.receiverSignal, 'error', 'Not connected');
+    showAlert(error.message || 'Could not connect to the sender.', {
       tone: 'error',
       actionLabel: 'Try again',
-      onAction: () => connectReceiver(),
+      onAction: () => {
+        state.phase = 'idle';
+        void connectReceiver();
+      },
     });
   }
 }
 
-function createFileReceiver(session) {
-  return new FileReceiver({
-    maxSize: APP_CONFIG.maxFileSize,
-    sendControl: (message) => session.send(JSON.stringify(message)),
-    onMeta: (meta) => {
-      if (state.session !== session) return;
-      onReceiverMeta(meta, session);
+function makeReceiverHandlers(getLink) {
+  return {
+    onSignaling(status) {
+      if (state.link !== getLink()) return;
+      if (status === 'online') {
+        setSignal(dom.receiverSignal, state.phase === 'approved' ? 'ok' : 'busy', state.phase === 'approved' ? 'Connected' : 'Signaling online');
+        hideAlert('signaling');
+      } else if (status === 'offline') {
+        setSignal(dom.receiverSignal, 'warn', 'Signaling offline');
+        showAlert('Signaling server disconnected. Reconnecting…', { tone: 'warning', key: 'signaling' });
+      }
     },
-    onProgress: ({ received }) => {
-      if (state.session !== session) return;
-      onReceiverProgress(received, session);
+    onStatus(status, info = {}) {
+      if (state.link !== getLink()) return;
+      if (status === 'reconnecting') {
+        setSignal(dom.receiverSignal, 'warn', 'Reconnecting…');
+        setStatus(dom.receiverStatus, 'warn', `Reconnecting${info.attempt ? ` (${info.attempt}/${APP_CONFIG.reconnectMaxAttempts})` : ''}…`);
+        if (state.phase === 'approved') {
+          setBadge(dom.receiverRoomStatus, 'Reconnecting', 'warn');
+          if (state.currentTransfer) {
+            dom.rtHint.hidden = false;
+            dom.rtHint.dataset.tone = 'warn';
+            dom.rtHint.textContent = 'Connection lost. Reconnecting and resuming from the last saved byte…';
+            setBadge(dom.rtBadge, 'Paused', 'warn');
+          }
+        }
+      } else if (status === 'error' && info.error) {
+        setSignal(dom.receiverSignal, 'error', 'Disconnected');
+        setStatus(dom.receiverStatus, 'error', info.error.message || 'Connection lost.');
+      }
     },
-    onFinishing: () => {
-      if (state.session !== session) return;
-      state.phase = 'finalizing';
-      setTransferStatus('Preparing', 'busy', 'Preparing download…');
+    onApproved(message) {
+      if (state.link !== getLink()) return;
+      state.phase = 'approved';
+      dom.joinPanel.hidden = true;
+      dom.receiverRoom.hidden = false;
+      dom.receiverRoomCode.textContent = state.code || '------';
+      setBadge(dom.receiverRoomStatus, 'Approved', 'ok');
+      setSignal(dom.receiverSignal, 'ok', 'Connected');
+      dom.receiverWaiting.hidden = Boolean(state.currentTransfer);
+      if (state.currentTransfer) {
+        setBadge(dom.rtBadge, 'Resuming', 'accent');
+        dom.rtStatus.textContent = 'Resuming';
+        dom.rtHint.hidden = false;
+        dom.rtHint.dataset.tone = 'warn';
+        dom.rtHint.textContent = 'Reconnected. Resuming from the last saved byte…';
+      } else {
+        dom.receiverWaiting.hidden = false;
+      }
+      if (message.resume?.jobId) {
+        setBadge(dom.receiverRoomStatus, 'Resuming', 'accent');
+      }
+      hideAlert('signaling');
+    },
+    onData(data) {
+      if (state.link !== getLink()) return;
+      handleReceiverData(data);
+    },
+    onDisconnected(reason) {
+      if (state.link !== getLink()) return;
+      setSignal(dom.receiverSignal, 'warn', 'Reconnecting…');
+      setBadge(dom.receiverRoomStatus, 'Reconnecting', 'warn');
+      if (state.currentTransfer) {
+        state.interruptPromise = state.currentTransfer
+          .interrupt()
+          .then((info) => {
+            state.resumeInfo = info;
+            return info;
+          })
+          .catch(() => null);
+        dom.rtHint.hidden = false;
+        dom.rtHint.dataset.tone = 'warn';
+        dom.rtHint.textContent = 'Connection lost. Keeping the partial file so the transfer can resume.';
+        setBadge(dom.rtBadge, 'Paused', 'warn');
+      } else {
+        setStatus(dom.receiverStatus, 'warn', reason || 'Connection lost. Reconnecting…');
+      }
+    },
+    onFatal(error) {
+      if (state.link !== getLink()) return;
+      if (state.currentTransfer) {
+        void state.currentTransfer.discard();
+        state.currentTransfer = null;
+      }
+      state.currentOffer = null;
+      state.resumeInfo = null;
+      state.interruptPromise = null;
+      state.phase = 'idle';
+      state.link = null;
+      dom.joinPanel.hidden = false;
+      dom.receiverRoom.hidden = true;
+      dom.offerPanel.hidden = true;
+      dom.receiverTransfer.hidden = true;
+      dom.codeInput.disabled = false;
+      dom.receiverName.disabled = false;
+      updateConnectButton();
+      setSignal(dom.receiverSignal, 'error', 'Disconnected');
+      setStatus(dom.receiverStatus, 'error', error.message || 'The sender closed the room.');
+      showAlert(error.message || 'The sender closed the room.', {
+        tone: 'error',
+        actionLabel: 'Back',
+        onAction: () => resetReceiverFlow(),
+      });
+    },
+    onError(error) {
+      if (state.link !== getLink()) return;
+      showAlert(error.message || 'The connection reported an error.', { tone: 'error' });
+    },
+    onReconnectFailed(error) {
+      if (state.link !== getLink()) return;
+      setSignal(dom.receiverSignal, 'error', 'Disconnected');
+      setBadge(dom.receiverRoomStatus, 'Offline', 'danger');
+      showAlert(error.message || 'Could not reconnect to the sender.', {
+        tone: 'error',
+        actionLabel: 'Retry',
+        onAction: () => state.link?.reconnectNow(),
+      });
+    },
+    prepareResume() {
+      return state.interruptPromise || Promise.resolve();
+    },
+    getResumeState() {
+      if (state.resumeInfo) return state.resumeInfo;
+      if (state.currentTransfer) return state.currentTransfer.getResumeInfo();
+      return null;
+    },
+  };
+}
+
+function handleReceiverData(data) {
+  if (typeof data === 'string') {
+    const message = parseControl(data);
+    if (!message) return;
+    if (message.type === 'offer') {
+      void handleOffer(message);
+      return;
+    }
+    if (message.type === 'meta' && state.currentTransfer) {
+      if (Number(message.offset) > 0) {
+        setBadge(dom.rtBadge, 'Resuming', 'accent');
+        dom.rtStatus.textContent = 'Resuming';
+      }
+      void state.currentTransfer.handleData(data);
+      return;
+    }
+    if (message.type === 'done' || message.type === 'cancel' || message.type === 'error') {
+      if (state.currentTransfer) void state.currentTransfer.handleData(data);
+      return;
+    }
+    return;
+  }
+  if (state.currentTransfer) {
+    void state.currentTransfer.handleData(data);
+  }
+}
+
+async function handleOffer(message) {
+  if (!message || typeof message.jobId !== 'string') return;
+  const size = Number(message.size);
+  if (!Number.isSafeInteger(size) || size < 0) return;
+  const diskAvailable = typeof window.showSaveFilePicker === 'function';
+  const maxBytes = diskAvailable ? APP_CONFIG.maxFileSize : APP_CONFIG.memoryFallbackLimit;
+  const tooLarge = size > maxBytes;
+
+  if (state.currentTransfer) {
+    await state.currentTransfer.discard();
+    state.currentTransfer = null;
+  }
+  state.currentOffer = {
+    jobId: message.jobId,
+    name: sanitizeFileName(message.name || 'package'),
+    rawName: String(message.name || 'package'),
+    size,
+    mime: String(message.mime || 'application/octet-stream'),
+    isZip: Boolean(message.isZip),
+    fileCount: Number(message.fileCount) || 0,
+  };
+  state.resumeInfo = null;
+  state.interruptPromise = null;
+  state.receiveSpeed.reset();
+  state.receiveProgress = null;
+
+  dom.offerPanel.hidden = false;
+  dom.receiverWaiting.hidden = true;
+  dom.receiverTransfer.hidden = true;
+  dom.rtDownload.hidden = true;
+  dom.offerName.textContent = state.currentOffer.name;
+  dom.offerSize.textContent = formatBytes(size);
+  const meta = [state.currentOffer.isZip ? 'ZIP package' : 'Single file'];
+  if (state.currentOffer.isZip && state.currentOffer.fileCount) meta.push(`${state.currentOffer.fileCount} files`);
+  meta.push(diskAvailable ? 'Save to disk available' : 'Browser download');
+  dom.offerMeta.textContent = meta.join(' · ');
+  dom.offerHint.hidden = !tooLarge;
+  if (tooLarge) {
+    dom.offerHint.dataset.tone = 'error';
+    dom.offerHint.textContent = `This package is ${formatBytes(size)}, but this browser can accept up to ${formatBytes(maxBytes)}.`;
+  }
+  dom.btnAcceptDisk.hidden = !diskAvailable;
+  dom.btnAcceptMemory.hidden = size > APP_CONFIG.memoryFallbackLimit;
+  dom.btnAcceptDisk.disabled = tooLarge;
+  dom.btnAcceptMemory.disabled = size > APP_CONFIG.memoryFallbackLimit;
+  dom.btnAcceptDisk.textContent = 'Choose save location';
+  dom.btnAcceptMemory.textContent = 'Download to browser';
+}
+
+async function acceptOffer(mode) {
+  const offer = state.currentOffer;
+  if (!offer) return;
+  const max = mode === 'disk' ? APP_CONFIG.maxFileSize : APP_CONFIG.memoryFallbackLimit;
+  if (offer.size > max) {
+    showAlert(`This package is too large for the selected save mode.`, { tone: 'error' });
+    return;
+  }
+
+  let writer;
+  try {
+    if (mode === 'disk') {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: sanitizeFileName(offer.name),
+      });
+      writer = new DiskWriter(handle, offer.name, offer.mime);
+    } else {
+      writer = new MemoryWriter(offer.name, offer.mime);
+    }
+  } catch (error) {
+    if (error?.name === 'AbortError') return;
+    showAlert(error?.message || 'Could not open the save destination.', { tone: 'error' });
+    return;
+  }
+
+  if (!state.currentOffer || state.currentOffer.jobId !== offer.jobId) return;
+  startIncomingTransfer(offer, writer, mode);
+}
+
+function startIncomingTransfer(offer, writer, mode) {
+  if (state.currentTransfer) {
+    void state.currentTransfer.discard();
+  }
+  state.currentOffer = null;
+  state.resumeInfo = null;
+  state.interruptPromise = null;
+  state.receiveSpeed.reset();
+  state.receiveProgress = null;
+  dom.offerPanel.hidden = true;
+  dom.receiverTransfer.hidden = false;
+  dom.receiverWaiting.hidden = true;
+  dom.rtRole.textContent = 'Receiving';
+  dom.rtName.textContent = offer.name;
+  setBadge(dom.rtBadge, 'Receiving', 'accent');
+  dom.rtProgress.value = 0;
+  dom.rtPercent.textContent = '0%';
+  dom.rtBytes.textContent = `0 B / ${formatBytes(offer.size)}`;
+  dom.rtStatus.textContent = 'Receiving';
+  dom.rtSpeed.textContent = '—';
+  dom.rtEta.textContent = '—';
+  dom.rtRemaining.textContent = formatBytes(offer.size);
+  dom.rtHint.hidden = true;
+  dom.rtHint.textContent = '';
+  dom.btnCancelReceive.hidden = false;
+  dom.rtDownload.hidden = true;
+  dom.rtDownload.removeAttribute('href');
+  dom.rtDownload.removeAttribute('download');
+  setBadge(dom.receiverRoomStatus, 'Transferring', 'accent');
+
+  const transfer = new TransferReceiver({
+    jobId: offer.jobId,
+    name: offer.name,
+    size: offer.size,
+    mime: offer.mime,
+    writer,
+    sendControl: (message) => state.link?.sendControl(message),
+    onProgress: ({ received, written, size }) => {
+      if (state.currentTransfer !== transfer) return;
+      updateReceiverProgress(received, written, size);
     },
     onDone: (result) => {
-      if (state.session !== session) return;
-      onReceiverDone(result, session);
+      if (state.currentTransfer !== transfer) return;
+      handleReceiveDone(result, offer, mode);
     },
     onError: (error) => {
-      if (state.session !== session) return;
-      onReceiverError(error, session);
+      if (state.currentTransfer !== transfer) return;
+      state.currentTransfer = null;
+      state.resumeInfo = null;
+      state.interruptPromise = null;
+      setBadge(dom.rtBadge, 'Failed', 'danger');
+      dom.rtStatus.textContent = 'Failed';
+      dom.rtHint.hidden = false;
+      dom.rtHint.dataset.tone = 'error';
+      dom.rtHint.textContent = error.message || 'The transfer failed.';
+      dom.btnCancelReceive.hidden = true;
+      setBadge(dom.receiverRoomStatus, 'Approved', 'ok');
+      showAlert(error.message || 'The transfer failed.', { tone: 'error' });
+      dom.receiverWaiting.hidden = false;
     },
     onCancel: (reason) => {
-      if (state.session !== session) return;
-      onReceiverCancel(reason, session);
+      if (state.currentTransfer !== transfer) return;
+      state.currentTransfer = null;
+      state.resumeInfo = null;
+      state.interruptPromise = null;
+      setBadge(dom.rtBadge, 'Canceled', 'warn');
+      dom.rtStatus.textContent = 'Canceled';
+      dom.rtHint.hidden = false;
+      dom.rtHint.dataset.tone = 'warn';
+      dom.rtHint.textContent = reason || 'The sender canceled the transfer.';
+      dom.btnCancelReceive.hidden = true;
+      setBadge(dom.receiverRoomStatus, 'Approved', 'ok');
+      showAlert(reason || 'The sender canceled the transfer.', { tone: 'warning' });
+      dom.receiverWaiting.hidden = false;
+    },
+    onInterrupted: (info) => {
+      state.resumeInfo = info;
+      setBadge(dom.rtBadge, 'Paused', 'warn');
+      dom.rtStatus.textContent = 'Reconnecting';
+      dom.rtHint.hidden = false;
+      dom.rtHint.dataset.tone = 'warn';
+      dom.rtHint.textContent = 'Connection lost. Reconnecting and resuming from the last saved byte…';
     },
   });
-}
-
-function onReceiverMeta(meta, session) {
-  if (state.session !== session) return;
-
-  if (state.downloadUrl) {
-    URL.revokeObjectURL(state.downloadUrl);
-    state.downloadUrl = null;
-  }
-  dom.downloadLink.hidden = true;
-  dom.downloadLink.removeAttribute('href');
-
-  state.transfer = {
-    id: meta.id,
-    name: meta.name,
-    size: meta.size,
-    mime: meta.mime,
-    receivedBytes: 0,
-  };
-  state.phase = 'transferring';
-  state.speedMeter.reset();
-
-  showTransferPanel({ role: 'receiver', name: meta.name, size: meta.size });
-  setTransferStatus('Receiving', 'busy', 'Receiving');
-  startTicker();
-  updateTransferUI();
-  setStatus(dom.receiverStatus, `Receiving ${meta.name}…`, 'busy');
-  dom.receiverReset.hidden = true;
-  dom.senderReset.hidden = true;
-
-  if (meta.size > APP_CONFIG.largeFileWarning) {
-    setTransferHint('Large file: keep both tabs open and in the foreground.', 'warn');
-  }
-}
-
-function onReceiverProgress(received, session) {
-  if (state.session !== session || !state.transfer) return;
-  state.transfer.receivedBytes = received;
-  state.speedMeter.add(received);
-}
-
-function onReceiverDone(result, session) {
-  if (state.session !== session || !state.transfer) return;
-
-  if (state.downloadUrl) {
-    URL.revokeObjectURL(state.downloadUrl);
-    state.downloadUrl = null;
-  }
-
-  // Let this throw before the UI claims success; FileReceiver will report the
-  // error to both sides if the device cannot allocate the download URL.
-  const url = URL.createObjectURL(result.blob);
-  state.downloadUrl = url;
-
-  state.transfer.receivedBytes = state.transfer.size;
-  state.phase = 'done';
-  stopTicker();
-  updateTransferUI();
-
-  setTransferStatus('Done', 'ok', 'Done');
-  dom.progress.value = 100;
-  dom.progressPercent.textContent = '100%';
-  dom.progressBytes.textContent = `${formatBytes(state.transfer.size)} / ${formatBytes(state.transfer.size)}`;
-  dom.metricSpeed.textContent = '—';
-  dom.metricEta.textContent = '0s';
-  dom.metricRemaining.textContent = '0 B';
-  dom.downloadLink.hidden = false;
-  setTransferHint('', 'warn');
-  dom.transferReset.textContent = 'Start over';
-  dom.receiverReset.hidden = true;
-  dom.senderReset.hidden = true;
-  setStatus(dom.receiverStatus, 'File received. Use the download button if it did not start.', 'ok');
-
-  const safeName = sanitizeFileName(result.name);
-
-  dom.downloadLink.href = url;
-  dom.downloadLink.download = safeName;
-  dom.downloadLink.textContent = 'Download file';
-  dom.downloadLink.title = safeName;
+  state.currentTransfer = transfer;
+  setBadge(dom.receiverRoomStatus, 'Transferring', 'accent');
 
   try {
-    dom.downloadLink.click();
+    state.link?.sendControl({
+      v: PROTOCOL_VERSION,
+      type: 'accept',
+      jobId: offer.jobId,
+      offset: writer.written,
+      mode,
+    });
+  } catch (error) {
+    transfer.discard();
+    state.currentTransfer = null;
+    showAlert(error.message || 'Could not accept the package.', { tone: 'error' });
+  }
+}
+
+function updateReceiverProgress(received, written, size) {
+  state.receiveProgress = { received, written, size };
+  state.receiveSpeed.add(received);
+  if (state.transferFrame) return;
+  state.transferFrame = requestAnimationFrame(() => {
+    state.transferFrame = null;
+    applyReceiverProgress();
+  });
+}
+
+function applyReceiverProgress() {
+  const transfer = state.currentTransfer;
+  const progress = state.receiveProgress;
+  if (!transfer || !progress) return;
+  const { received, written, size } = progress;
+  const percent = size > 0 ? clamp((received / size) * 100, 0, 100) : 100;
+  const speed = state.receiveSpeed.getSpeed();
+  const remaining = Math.max(0, size - received);
+  dom.rtProgress.value = percent;
+  dom.rtPercent.textContent = formatPercent(percent);
+  dom.rtBytes.textContent = `${formatBytes(received)} / ${formatBytes(size)}`;
+  dom.rtStatus.textContent = written < received ? 'Saving' : 'Receiving';
+  dom.rtSpeed.textContent = formatSpeed(speed);
+  dom.rtEta.textContent = speed > 0 ? formatEta(remaining / speed) : '—';
+  dom.rtRemaining.textContent = formatBytes(remaining);
+}
+
+function handleReceiveDone(result, offer, mode) {
+  state.currentTransfer = null;
+  state.currentOffer = null;
+  state.resumeInfo = null;
+  state.interruptPromise = null;
+  state.receiveProgress = null;
+  dom.rtProgress.value = 100;
+  dom.rtPercent.textContent = '100%';
+  dom.rtBytes.textContent = `${formatBytes(offer.size)} / ${formatBytes(offer.size)}`;
+  dom.rtStatus.textContent = 'Saved';
+  dom.rtSpeed.textContent = '—';
+  dom.rtEta.textContent = '0s';
+  dom.rtRemaining.textContent = '0 B';
+  dom.btnCancelReceive.hidden = true;
+  dom.rtHint.hidden = false;
+  dom.rtHint.dataset.tone = 'ok';
+  setBadge(dom.rtBadge, 'Done', 'ok');
+  setBadge(dom.receiverRoomStatus, 'Approved', 'ok');
+
+  const item = {
+    id: offer.jobId,
+    name: offer.name,
+    size: offer.size,
+    mode,
+    url: null,
+    fileHandle: result.fileHandle || null,
+  };
+
+  if (mode === 'memory' && result.blob) {
+    const url = URL.createObjectURL(result.blob);
+    state.downloadUrl = url;
+    dom.rtDownload.href = url;
+    dom.rtDownload.download = sanitizeFileName(offer.name);
+    dom.rtDownload.textContent = 'Download file';
+    dom.rtDownload.hidden = false;
+    item.url = url;
+    dom.rtHint.textContent = 'File is ready. Use the download button if it did not start.';
+    try {
+      dom.rtDownload.click();
+    } catch {
+      // The visible link is the fallback.
+    }
+  } else {
+    dom.rtDownload.hidden = true;
+    dom.rtHint.textContent = 'Saved to your chosen location.';
+  }
+
+  state.receivedItems.unshift(item);
+  trimReceivedMemory();
+  renderReceivedItems();
+  dom.receiverWaiting.hidden = false;
+}
+
+function trimReceivedMemory() {
+  let total = state.receivedItems
+    .filter((item) => item.url)
+    .reduce((sum, item) => sum + item.size, 0);
+  if (total <= APP_CONFIG.memoryFallbackLimit) return;
+  for (let index = state.receivedItems.length - 1; index >= 0 && total > APP_CONFIG.memoryFallbackLimit; index -= 1) {
+    const item = state.receivedItems[index];
+    if (!item.url) continue;
+    URL.revokeObjectURL(item.url);
+    item.url = null;
+    item.expired = true;
+    total -= item.size;
+  }
+}
+
+function renderReceivedItems() {
+  dom.receivedList.replaceChildren();
+  dom.receivedEmpty.hidden = state.receivedItems.length > 0;
+  dom.receivedSummary.textContent = state.receivedItems.length
+    ? `${state.receivedItems.length} received`
+    : 'None yet';
+  for (const item of state.receivedItems) {
+    const row = makeEl('div', 'received-row');
+    const icon = makeEl('span', 'package-icon', item.mode === 'disk' ? 'SAVED' : 'FILE');
+    const main = makeEl('div', 'package-main');
+    main.append(
+      makeEl('span', 'package-name', item.name),
+      makeEl('span', 'package-meta', `${formatBytes(item.size)} · ${item.mode === 'disk' ? 'Saved to disk' : 'In browser'}`),
+    );
+    row.append(icon, main);
+    if (item.url) {
+      const link = makeEl('a', '', 'Download');
+      link.href = item.url;
+      link.download = sanitizeFileName(item.name);
+      row.append(link);
+    } else if (item.expired) {
+      row.append(makeEl('span', 'package-meta', 'Download expired'));
+    }
+    dom.receivedList.append(row);
+  }
+}
+
+async function cancelReceive() {
+  const transfer = state.currentTransfer;
+  if (!transfer) return;
+  if (!window.confirm('Cancel this transfer?')) return;
+  try {
+    await transfer.cancel('Receiver canceled the transfer.');
   } catch {
-    // The visible link is the fallback if the automatic download is blocked.
+    await transfer.discard();
+  }
+  if (state.currentTransfer === transfer) {
+    state.currentTransfer = null;
+    state.resumeInfo = null;
+    state.interruptPromise = null;
+    setBadge(dom.rtBadge, 'Canceled', 'warn');
+    dom.rtStatus.textContent = 'Canceled';
+    dom.btnCancelReceive.hidden = true;
+    dom.rtHint.hidden = false;
+    dom.rtHint.dataset.tone = 'warn';
+    dom.rtHint.textContent = 'Transfer canceled.';
+    dom.receiverWaiting.hidden = false;
   }
 }
 
-function onReceiverError(error, session) {
-  if (state.session !== session || state.phase === 'done') return;
-
-  state.receiver?.abort({ notify: false });
-  stopTicker();
-  clearTimeout(state.completeTimer);
-  state.completeTimer = null;
-  state.phase = 'error';
-
-  if (state.transfer) {
-    setTransferStatus('Failed', 'error', 'Transfer failed');
-    setTransferHint(error.message || 'The transfer failed.', 'error');
-    dom.transferReset.textContent = 'Start over';
-    dom.downloadLink.hidden = true;
-    dom.receiverReset.hidden = true;
-    setStatus(dom.receiverStatus, 'Transfer failed.', 'error');
-    showAlert(error.message || 'The transfer failed.', {
-      tone: 'error',
-      actionLabel: 'Start over',
-      onAction: () => resetApp(),
+function declineOffer() {
+  const offer = state.currentOffer;
+  if (!offer) return;
+  try {
+    state.link?.sendControl({
+      v: PROTOCOL_VERSION,
+      type: 'decline',
+      jobId: offer.jobId,
+      message: 'The receiver declined the package.',
     });
-    return;
+  } catch {
+    // ignore
   }
-
-  setStatus(dom.receiverStatus, error.message || 'The transfer failed.', 'error');
-  dom.codeInput.disabled = false;
-  dom.btnConnect.disabled = !isValidCode(dom.codeInput.value);
-  dom.receiverReset.hidden = false;
-  dom.receiverReset.textContent = 'Back';
-  showAlert(error.message || 'The transfer failed.', {
-    tone: 'error',
-    actionLabel: 'Try again',
-    onAction: () => connectReceiver(),
-  });
+  state.currentOffer = null;
+  dom.offerPanel.hidden = true;
+  dom.receiverWaiting.hidden = false;
 }
 
-function onReceiverCancel(reason, session) {
-  if (state.session !== session || state.phase === 'done') return;
+/* ------------------------------------------------------------------ */
+/* Reset / navigation                                                 */
+/* ------------------------------------------------------------------ */
 
-  stopTicker();
-  clearTimeout(state.completeTimer);
-  state.completeTimer = null;
-  state.phase = 'error';
-  setTransferStatus('Canceled', 'warn', 'Canceled');
-  setTransferHint(String(reason || 'The sender canceled the transfer.').slice(0, 300), 'warn');
-  dom.transferReset.textContent = 'Start over';
-  dom.downloadLink.hidden = true;
-  dom.receiverReset.hidden = true;
-  setStatus(dom.receiverStatus, 'Transfer canceled by the sender.', 'warn');
-  showAlert(String(reason || 'The sender canceled the transfer.').slice(0, 300), {
-    tone: 'warning',
-    actionLabel: 'Start over',
-    onAction: () => resetApp(),
-  });
-}
-
-function onReceiverConnectionClosed() {
-  if (state.phase === 'done' || state.phase === 'error') return;
-
-  if (state.transfer) {
-    state.receiver?.abort({ notify: false });
-    stopTicker();
-    clearTimeout(state.completeTimer);
-    state.completeTimer = null;
-    state.phase = 'error';
-    setTransferStatus('Stopped', 'warn', 'Transfer stopped');
-    setTransferHint('The sender canceled or the connection was lost. Start over and ask the sender for a new code.', 'warn');
-    dom.transferReset.textContent = 'Start over';
-    dom.downloadLink.hidden = true;
-    dom.receiverReset.hidden = true;
-    setStatus(dom.receiverStatus, 'Transfer stopped.', 'warn');
-    showAlert('The sender canceled or the connection was lost.', {
-      tone: 'warning',
-      actionLabel: 'Start over',
-      onAction: () => resetApp(),
-    });
-    return;
+function stopSenderJobs() {
+  for (const job of state.jobs) {
+    clearTimeout(job.offerTimer);
+    clearTimeout(job.completeTimer);
+    job.abortController?.abort();
   }
-
-  state.phase = 'error';
-  setStatus(dom.receiverStatus, 'Sender disconnected.', 'error');
-  dom.codeInput.disabled = false;
-  dom.btnConnect.disabled = !isValidCode(dom.codeInput.value);
-  dom.receiverReset.hidden = false;
-  dom.receiverReset.textContent = 'Back';
-  showAlert('The sender disconnected.', {
-    tone: 'error',
-    actionLabel: 'Try again',
-    onAction: () => connectReceiver(),
-  });
 }
 
-function onReceiverConnectionError(error) {
-  if (state.phase === 'done' || state.phase === 'error') return;
-
-  if (state.transfer) {
-    state.receiver?.abort({ notify: false });
-    stopTicker();
-    clearTimeout(state.completeTimer);
-    state.completeTimer = null;
-    state.phase = 'error';
-    setTransferStatus('Failed', 'error', 'Transfer failed');
-    setTransferHint(error.message, 'error');
-    dom.transferReset.textContent = 'Start over';
-    dom.downloadLink.hidden = true;
-    dom.receiverReset.hidden = true;
-    setStatus(dom.receiverStatus, 'Transfer failed.', 'error');
-    showAlert(error.message, {
-      tone: 'error',
-      actionLabel: 'Start over',
-      onAction: () => resetApp(),
-    });
-    return;
+function resetSenderFlow({ toLanding = true } = {}) {
+  stopSenderJobs();
+  state.room?.destroy();
+  state.room = null;
+  for (const packageInfo of state.packages) {
+    if (packageInfo.opfsName) void removeOpfsFile(packageInfo.opfsName);
   }
+  state.packages = [];
+  state.jobs = [];
+  state.receivers = [];
+  state.activeJobs = 0;
+  state.selectedPackageIds.clear();
+  state.selectedReceiverTokens.clear();
+  state.receiverSelectionTouched.clear();
+  state.buildGeneration += 1;
+  state.code = null;
+  state.key = null;
+  state.role = null;
+  state.phase = 'idle';
+  if (toLanding) {
+    showView('landing');
+    hideAlert();
+    setSignal(dom.senderSignal, 'busy', 'Connecting…');
+    dom.senderCode.textContent = '------';
+  }
+}
 
-  state.phase = 'error';
-  setStatus(dom.receiverStatus, error.message, 'error');
+function resetReceiverFlow({ toLanding = true } = {}) {
+  if (state.link) {
+    state.link.destroy();
+    state.link = null;
+  }
+  if (state.currentTransfer) {
+    void state.currentTransfer.discard();
+    state.currentTransfer = null;
+  }
+  clearReceiverState();
+  state.currentOffer = null;
+  state.role = null;
+  state.phase = 'idle';
+  state.code = null;
+  state.key = null;
+  dom.offerPanel.hidden = true;
+  dom.receiverTransfer.hidden = true;
+  dom.rtDownload.hidden = true;
+  dom.receiverRoom.hidden = true;
+  dom.joinPanel.hidden = false;
   dom.codeInput.disabled = false;
-  dom.btnConnect.disabled = !isValidCode(dom.codeInput.value);
-  dom.receiverReset.hidden = false;
-  dom.receiverReset.textContent = 'Back';
-  showAlert(error.message, {
-    tone: 'error',
-    actionLabel: 'Try again',
-    onAction: () => connectReceiver(),
-  });
+  dom.receiverName.disabled = false;
+  dom.codeInput.value = '';
+  dom.codeInput.setAttribute('aria-invalid', 'false');
+  setStatus(dom.receiverStatus, 'idle', 'Enter the code from the sender, or scan their QR.');
+  setSignal(dom.receiverSignal, 'idle', 'Not connected');
+  setBadge(dom.receiverAuthBadge, 'Private key', 'accent');
+  renderReceivedItems();
+  updateConnectButton();
+  if (toLanding) {
+    showView('landing');
+    hideAlert();
+  }
 }
 
-
-function isBusy() {
-  return (
-    state.phase === 'starting' ||
-    state.phase === 'connecting' ||
-    state.phase === 'transferring' ||
-    state.phase === 'finalizing'
-  );
+function requestSenderLeave() {
+  const active = state.jobs.some((job) => ['offering', 'transferring', 'confirming'].includes(job.status));
+  if (active && !window.confirm('Cancel active transfers and leave the room?')) return;
+  resetSenderFlow();
 }
 
-function isActiveTransfer() {
-  return state.phase === 'transferring' || state.phase === 'finalizing';
+function requestReceiverLeave() {
+  const active = Boolean(state.currentTransfer);
+  if (active && !window.confirm('Cancel the current transfer and leave the room?')) return;
+  resetReceiverFlow();
 }
+
+/* ------------------------------------------------------------------ */
+/* Event wiring                                                       */
+/* ------------------------------------------------------------------ */
+
+let dragDepth = 0;
 
 function wireEvents() {
   dom.btnSend.addEventListener('click', () => {
-    void startSender();
+    void startSenderFlow();
   });
-
   dom.btnReceive.addEventListener('click', () => {
     startReceiverFlow();
   });
 
-  dom.senderBack.addEventListener('click', () => {
-    requestReset();
-  });
-  dom.senderReset.addEventListener('click', () => {
-    requestReset();
-  });
+  dom.btnSenderBack.addEventListener('click', requestSenderLeave);
+  dom.btnReceiverBack.addEventListener('click', requestReceiverLeave);
+  dom.btnReceiverLeave.addEventListener('click', requestReceiverLeave);
 
-  dom.receiverBack.addEventListener('click', () => {
-    requestReset();
+  dom.btnCopyCode.addEventListener('click', () => {
+    if (state.code) void copyAndPulse(dom.btnCopyCode, state.code);
   });
-  dom.receiverReset.addEventListener('click', () => {
-    requestReset();
+  dom.btnCopyLink.addEventListener('click', () => {
+    if (state.code && state.key) void copyAndPulse(dom.btnCopyLink, buildJoinUrl(state.code, state.key));
   });
+  dom.btnShowQr.addEventListener('click', showQr);
+  dom.btnLock.addEventListener('click', updateLock);
+  dom.btnSendSelected.addEventListener('click', sendSelected);
 
-  dom.transferReset.addEventListener('click', () => {
-    requestReset();
+  dom.btnPickFiles.addEventListener('click', (event) => {
+    event.stopPropagation();
+    dom.fileInput.click();
   });
-
-  dom.btnCopy.addEventListener('click', () => {
-    void copyCode();
+  dom.btnPickFolder.addEventListener('click', (event) => {
+    event.stopPropagation();
+    dom.folderInput.click();
   });
-
+  dom.dropzone.addEventListener('click', () => dom.fileInput.click());
   dom.fileInput.addEventListener('change', () => {
-    onFileChange();
+    void addFromFileList(dom.fileInput.files, { folder: false });
+    dom.fileInput.value = '';
+  });
+  dom.folderInput.addEventListener('change', () => {
+    void addFromFileList(dom.folderInput.files, { folder: true });
+    dom.folderInput.value = '';
   });
 
-  dom.btnSendFile.addEventListener('click', () => {
-    void sendSelectedFile();
+  dom.dropzone.addEventListener('dragenter', (event) => {
+    event.preventDefault();
+    dragDepth += 1;
+    dom.dropzone.classList.add('is-dragover');
+  });
+  dom.dropzone.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  });
+  dom.dropzone.addEventListener('dragleave', (event) => {
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dom.dropzone.classList.remove('is-dragover');
+  });
+  dom.dropzone.addEventListener('drop', (event) => {
+    event.preventDefault();
+    dragDepth = 0;
+    dom.dropzone.classList.remove('is-dragover');
+    if (event.dataTransfer) void addFromDrop(event.dataTransfer);
+  });
+  window.addEventListener('dragover', (event) => event.preventDefault());
+  window.addEventListener('drop', (event) => event.preventDefault());
+
+  dom.pendingList.addEventListener('click', (event) => {
+    const approve = event.target.closest('[data-approve]');
+    if (approve) {
+      state.room?.approve(approve.dataset.approve);
+      return;
+    }
+    const decline = event.target.closest('[data-decline]');
+    if (decline) state.room?.decline(decline.dataset.decline);
   });
 
-  dom.codeInput.addEventListener('input', () => {
-    onCodeInput();
+  dom.receiverList.addEventListener('change', (event) => {
+    const checkbox = event.target.closest('[data-receiver-select]');
+    if (!checkbox) return;
+    const token = checkbox.dataset.receiverSelect;
+    state.receiverSelectionTouched.add(token);
+    if (checkbox.checked) state.selectedReceiverTokens.add(token);
+    else state.selectedReceiverTokens.delete(token);
+    updateSendButton();
   });
 
+  dom.receiverList.addEventListener('click', (event) => {
+    const remove = event.target.closest('[data-remove-receiver]');
+    if (!remove) return;
+    const token = remove.dataset.removeReceiver;
+    if (window.confirm('Remove this receiver from the room?')) {
+      state.room?.revoke(token);
+    }
+  });
+
+  dom.packageList.addEventListener('change', (event) => {
+    const checkbox = event.target.closest('[data-package-select]');
+    if (!checkbox) return;
+    if (checkbox.checked) state.selectedPackageIds.add(checkbox.dataset.packageSelect);
+    else state.selectedPackageIds.delete(checkbox.dataset.packageSelect);
+    updateSendButton();
+  });
+
+  dom.packageList.addEventListener('click', (event) => {
+    const remove = event.target.closest('[data-remove-package]');
+    if (!remove) return;
+    const packageInfo = findPackage(remove.dataset.removePackage);
+    if (packageInfo) void removePackage(packageInfo);
+  });
+
+  dom.jobList.addEventListener('click', (event) => {
+    const cancel = event.target.closest('[data-cancel-job]');
+    if (cancel) {
+      const job = findJob(cancel.dataset.cancelJob);
+      if (job) cancelJob(job);
+      return;
+    }
+    const retry = event.target.closest('[data-retry-job]');
+    if (retry) {
+      const job = findJob(retry.dataset.retryJob);
+      if (job) retryJob(job);
+    }
+  });
+
+  dom.codeInput.addEventListener('input', updateConnectButton);
   dom.codeInput.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter') return;
     event.preventDefault();
     if (!dom.btnConnect.disabled) void connectReceiver();
   });
+  dom.btnConnect.addEventListener('click', () => void connectReceiver());
 
-  dom.btnConnect.addEventListener('click', () => {
-    void connectReceiver();
+  dom.btnAcceptDisk.addEventListener('click', () => void acceptOffer('disk'));
+  dom.btnAcceptMemory.addEventListener('click', () => void acceptOffer('memory'));
+  dom.btnDeclineOffer.addEventListener('click', declineOffer);
+  dom.btnCancelReceive.addEventListener('click', () => void cancelReceive());
+
+  dom.btnCloseQr.addEventListener('click', closeQr);
+  dom.btnCopyQrLink.addEventListener('click', () => {
+    if (dom.qrLink.value) void copyAndPulse(dom.btnCopyQrLink, dom.qrLink.value);
+  });
+  dom.btnShareLink.addEventListener('click', () => void shareQrLink());
+  dom.qrDialog.addEventListener('click', (event) => {
+    if (event.target === dom.qrDialog) closeQr();
+  });
+  dom.qrDialog.addEventListener('close', () => {
+    state.qrOpen = false;
+    setCursorSuppressed(false);
   });
 
-  dom.alertDismiss.addEventListener('click', () => {
-    hideAlert();
-  });
-
+  dom.alertDismiss.addEventListener('click', () => hideAlert());
   dom.alertAction.addEventListener('click', () => {
     const action = state.alertAction;
     hideAlert();
@@ -1344,35 +2188,75 @@ function wireEvents() {
   });
 
   window.addEventListener('beforeunload', (event) => {
-    if (!isActiveTransfer()) return;
+    const activeJobs = state.jobs.some((job) =>
+      ['offering', 'transferring', 'confirming'].includes(job.status),
+    );
+    if (!activeJobs && !state.currentTransfer) return;
     event.preventDefault();
     event.returnValue = '';
   });
 
-  // If the tab is hidden mid-transfer, browsers may throttle timers. This is a
-  // heads-up only; the transfer itself keeps running.
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden || !isActiveTransfer()) return;
-    if (state.role === 'sender' && state.transfer && state.transfer.ackedBytes < state.transfer.size) {
-      setTransferHint('This tab is in the background. Keep it visible for the fastest transfer.', 'warn');
+    if (!document.hidden) return;
+    const active = state.jobs.some((job) => job.status === 'transferring');
+    if (active || state.currentTransfer) {
+      showAlert('Keep this tab visible. Browsers throttle background tabs and can slow the transfer.', {
+        tone: 'warning',
+        autoHideMs: 6000,
+      });
     }
   });
 }
 
+async function addFromFileList(fileList, { folder }) {
+  if (!fileList || !fileList.length) return;
+  try {
+    const selection = collectFromFileList(fileList, { folder });
+    addPackageFromSelection(selection);
+  } catch (error) {
+    showAlert(error?.message || 'Could not read that selection.', { tone: 'error' });
+  }
+}
+
+async function addFromDrop(dataTransfer) {
+  try {
+    const selection = await collectFromDrop(dataTransfer);
+    addPackageFromSelection(selection);
+  } catch (error) {
+    showAlert(error?.message || 'Could not read the dropped items.', { tone: 'error' });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Init                                                               */
+/* ------------------------------------------------------------------ */
+
 function init() {
+  initEffects();
   wireEvents();
   showView('landing');
 
   if (location.protocol === 'file:') {
-    showAlert('Open this page over HTTP or HTTPS. Browsers block WebRTC connections on file:// pages.', {
+    showAlert('Open this page over HTTP or HTTPS. Browsers block WebRTC and folder ZIPs on file:// pages.', {
       tone: 'error',
     });
-    return;
-  }
-
-  if (!globalThis.RTCPeerConnection || !globalThis.Peer) {
+  } else if (!globalThis.RTCPeerConnection || !globalThis.Peer) {
     showAlert('This browser does not support WebRTC data channels or PeerJS failed to load.', {
       tone: 'error',
+    });
+  } else if (!canUseOpfs()) {
+    showAlert('This browser cannot build folder ZIPs because browser storage is unavailable. Single files still work.', {
+      tone: 'warning',
+      autoHideMs: 7000,
+    });
+  }
+
+  const invite = parseJoinHash();
+  if (invite.code) {
+    startReceiverFlow({
+      code: invite.code,
+      key: invite.key,
+      autoConnect: true,
     });
   }
 }
