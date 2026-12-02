@@ -1822,7 +1822,7 @@ h2 {
   transform-origin: 4.2px 2.5px;
   transform: rotate(-8deg) scale(1);
   transition: transform 190ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.28));
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.55)) drop-shadow(0 1px 1px rgba(0, 0, 0, 0.22));
 }
 
 .cursor.is-expanded .cursor-arrow {
@@ -1835,30 +1835,6 @@ h2 {
 
 .cursor.is-pressed .cursor-arrow {
   transform: rotate(-8deg) scale(0.84);
-}
-
-.cursor-trail {
-  position: fixed;
-  inset: 0;
-  z-index: 9999;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  opacity: 0;
-  color: var(--accent);
-  transition: opacity 120ms ease;
-}
-
-.cursor-trail.is-visible {
-  opacity: 1;
-}
-
-.cursor-trail.is-hidden {
-  opacity: 0 !important;
-}
-
-.cursor-trail-streak {
-  filter: drop-shadow(0 0 1px rgba(23, 23, 19, 0.35));
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -1882,8 +1858,7 @@ h2 {
     cursor: auto !important;
   }
 
-  html.custom-cursor-enabled.cursor-suppressed .cursor,
-  html.custom-cursor-enabled.cursor-suppressed .cursor-trail {
+  html.custom-cursor-enabled.cursor-suppressed .cursor {
     opacity: 0 !important;
   }
 }

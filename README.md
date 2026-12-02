@@ -15,7 +15,7 @@ The app is plain HTML, CSS, and vanilla JavaScript. There is no build step and n
 - **5 GB packages** — stream to disk on Chromium desktop. The in-memory fallback is capped at 1 GB.
 - **Resume on reconnect** — if the data connection drops while both pages stay open, the sender resumes from the receiver's last durably written byte.
 - **QR invite links** — the room key lives in the URL fragment, so it is not sent to the hosting server.
-- **Landing interactions** — the room mockup and its “NO UPLOAD” sticker tilt together up to 10° in 3D, and a neon custom cursor with a tapered trailing streak expands over interactive elements.
+- **Landing interactions** — the room mockup and its “NO UPLOAD” sticker tilt together up to 10° in 3D, and a hollow neon-green arrow cursor expands over interactive elements.
 - **Responsive editorial UI** — light/dark themes, readable type, large touch targets, reduced-motion support.
 
 ## How it works
@@ -222,7 +222,7 @@ These checks were run during v2 development in Chromium through the OpenCode bro
 | 16 | 375 px responsive check: landing, sender, receiver, transfer panel; no horizontal overflow | Pass |
 | 17 | Lighthouse landing: Accessibility 100, Best Practices 100, SEO 100 | Pass |
 | 18 | Landing card (including the “NO UPLOAD” sticker): ±10° tilt follows pointer; returns flat on leave | Pass |
-| 19 | Custom cursor: expands over the card, leaves a tapered streak, hides over text inputs, restores native cursor in QR dialog | Pass |
+| 19 | Custom cursor: hollow neon-green outline, same arrow shape, no trail, expands over the card, hides over text inputs, restores native cursor in QR dialog | Pass |
 | 20 | Lighthouse sender view: Accessibility 100, Best Practices 100, SEO 100 | Pass |
 
 Notes:
