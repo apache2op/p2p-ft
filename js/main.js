@@ -4,6 +4,7 @@ import {
   sendFileFromOffset,
   TransferReceiver,
   DiskWriter,
+  OpfsWriter,
   MemoryWriter,
   parseControl,
 } from './transfer.js';
@@ -21,6 +22,7 @@ import {
   buildJoinUrl,
   clamp,
   createId,
+  detectReceiveCapabilities,
   formatBytes,
   formatEta,
   formatPercent,
@@ -31,7 +33,9 @@ import {
   getInitials,
   isAbortError,
   isValidCode,
+  normalizeReceiverName,
   parseJoinHash,
+  randomToken,
   sanitizeFileName,
   SpeedMeter,
 } from './utils.js';
@@ -49,6 +53,7 @@ const dom = {
   alertMessage: $('alert-message'),
   alertAction: $('alert-action'),
   alertDismiss: $('alert-dismiss'),
+  announcer: $('app-announcer'),
 
   btnSend: $('btn-send'),
   btnReceive: $('btn-receive'),
@@ -91,7 +96,13 @@ const dom = {
   receiverAuthBadge: $('receiver-auth-badge'),
   receiverRoom: $('receiver-room'),
   receiverRoomCode: $('receiver-room-code'),
+  receiverRoomName: $('receiver-room-name'),
+  receiverRoomLock: $('receiver-room-lock'),
   receiverRoomStatus: $('receiver-room-status'),
+  btnEditName: $('btn-edit-name'),
+  nameEditor: $('name-editor'),
+  receiverRoomNameInput: $('receiver-room-name-input'),
+  btnCancelName: $('btn-cancel-name'),
   btnReceiverLeave: $('btn-receiver-leave'),
   receiverWaiting: $('receiver-waiting'),
   offerPanel: $('offer-panel'),
@@ -100,6 +111,7 @@ const dom = {
   offerMeta: $('offer-meta'),
   offerHint: $('offer-hint'),
   btnAcceptDisk: $('btn-accept-disk'),
+  btnAcceptOpfs: $('btn-accept-opfs'),
   btnAcceptMemory: $('btn-accept-memory'),
   btnDeclineOffer: $('btn-decline-offer'),
 
@@ -165,6 +177,7 @@ const state = {
   jobsFrame: null,
   transferFrame: null,
   qrOpen: false,
+  receiveCapabilities: null,
 };
 
 /* ------------------------------------------------------------------ */
@@ -205,6 +218,8 @@ function showAlert(
   state.alertKey = key;
   state.alertAction = onAction;
   dom.alert.dataset.tone = tone;
+  dom.alert.setAttribute('role', tone === 'error' ? 'alert' : 'status');
+  dom.alert.setAttribute('aria-live', tone === 'error' ? 'assertive' : 'polite');
   dom.alertMessage.textContent = message;
   dom.alert.hidden = false;
   if (actionLabel && onAction) {
@@ -217,6 +232,15 @@ function showAlert(
   if (autoHideMs > 0) {
     state.alertTimer = setTimeout(() => hideAlert(key), autoHideMs);
   }
+}
+
+function announce(message) {
+  if (!dom.announcer || !message) return;
+  dom.announcer.textContent = '';
+  // A separate task makes sure repeated messages are announced again.
+  setTimeout(() => {
+    dom.announcer.textContent = message;
+  }, 30);
 }
 
 function hideAlert(key = null) {
@@ -307,6 +331,14 @@ function findJob(id) {
   return state.jobs.find((job) => job.id === id) || null;
 }
 
+function receiverCapabilityLabel(receiver) {
+  const capabilities = receiver.capabilities || {};
+  const limit = formatBytes(capabilities.maxBytes ?? APP_CONFIG.memoryFallbackLimit);
+  if (capabilities.disk) return `Save to disk · ${limit}`;
+  if (capabilities.opfs) return `Browser storage · ${limit}`;
+  return `Browser memory · ${limit}`;
+}
+
 function updateReceiver(snapshot) {
   const index = state.receivers.findIndex((receiver) => receiver.token === snapshot.token);
   if (index >= 0) state.receivers[index] = { ...state.receivers[index], ...snapshot };
@@ -385,9 +417,7 @@ function renderReceiverList(approved, disconnected) {
         'receiver-sub',
         receiver.status === 'disconnected'
           ? 'Reconnecting…'
-          : receiver.capabilities?.maxBytes >= APP_CONFIG.maxFileSize
-            ? '5 GB capable'
-            : `${formatBytes(receiver.capabilities?.maxBytes || APP_CONFIG.memoryFallbackLimit)} limit`,
+          : receiverCapabilityLabel(receiver),
       ),
     );
     const remove = makeEl('button', 'icon-btn receiver-remove', '×');
@@ -625,6 +655,15 @@ function makeSenderHandlers(room) {
       }
       renderSender();
     },
+    onReceiverRenamed(snapshot) {
+      if (state.room !== room) return;
+      const previous = findReceiver(snapshot.token)?.name;
+      updateReceiver(snapshot);
+      renderSender();
+      if (previous && previous !== snapshot.name) {
+        announce(`${previous} is now ${snapshot.name}.`);
+      }
+    },
     onReceiverDisconnected(snapshot) {
       if (state.room !== room) return;
       updateReceiver(snapshot);
@@ -645,7 +684,13 @@ function makeSenderHandlers(room) {
     onLockChanged(locked) {
       if (state.room !== room) return;
       renderSender();
-      if (locked) showAlert('Room locked. New receivers cannot join.', { tone: 'info', autoHideMs: 4000 });
+      showAlert(
+        locked
+          ? 'Room locked. New receivers cannot join until you unlock it.'
+          : 'Room unlocked. New receivers can join again.',
+        { tone: locked ? 'warning' : 'ok', autoHideMs: 4000, key: 'room-lock' },
+      );
+      announce(locked ? 'Room locked.' : 'Room unlocked.');
     },
     onData(token, data) {
       if (state.room !== room) return;
@@ -1279,8 +1324,8 @@ function sendSelected() {
   let added = 0;
   for (const packageInfo of packages) {
     for (const receiver of receivers) {
-      if (packageInfo.size > (receiver.capabilities?.maxBytes || APP_CONFIG.memoryFallbackLimit)) {
-        skipped.push(`${receiver.name} can only accept ${formatBytes(receiver.capabilities?.maxBytes || APP_CONFIG.memoryFallbackLimit)}`);
+      if (packageInfo.size > (receiver.capabilities?.maxBytes ?? APP_CONFIG.memoryFallbackLimit)) {
+        skipped.push(`${receiver.name} can only accept ${formatBytes(receiver.capabilities?.maxBytes ?? APP_CONFIG.memoryFallbackLimit)}`);
         continue;
       }
       const duplicate = state.jobs.some(
@@ -1341,6 +1386,7 @@ function clearReceiverState() {
   state.receiveProgress = null;
   for (const item of state.receivedItems) {
     if (item.url) URL.revokeObjectURL(item.url);
+    if (item.opfsName) void removeOpfsFile(item.opfsName);
   }
   state.receivedItems = [];
   if (state.downloadUrl) {
@@ -1364,6 +1410,7 @@ function startReceiverFlow({ code = '', key = null, autoConnect = false } = {}) 
   state.inviteCode = code || null;
   state.inviteKey = key || null;
   showView('receiver');
+  if (canUseOpfs()) void cleanupOpfs();
   dom.joinPanel.hidden = false;
   dom.receiverRoom.hidden = true;
   dom.codeInput.disabled = false;
@@ -1453,6 +1500,45 @@ async function connectReceiver() {
   }
 }
 
+function updateReceiverLock(locked) {
+  dom.receiverRoomLock.hidden = !locked;
+  if (locked) setBadge(dom.receiverRoomLock, 'Locked', 'warn');
+}
+
+function openNameEditor() {
+  if (state.phase !== 'approved' || !state.link) return;
+  dom.receiverRoomNameInput.value = dom.receiverRoomName.textContent;
+  dom.nameEditor.hidden = false;
+  dom.btnEditName.setAttribute('aria-expanded', 'true');
+  dom.receiverRoomNameInput.focus();
+  dom.receiverRoomNameInput.select();
+}
+
+function closeNameEditor({ returnFocus = false } = {}) {
+  dom.nameEditor.hidden = true;
+  dom.btnEditName.setAttribute('aria-expanded', 'false');
+  if (returnFocus) dom.btnEditName.focus();
+}
+
+function saveReceiverName(event) {
+  event.preventDefault();
+  if (state.phase !== 'approved' || !state.link) {
+    closeNameEditor({ returnFocus: true });
+    return;
+  }
+  const name = state.link.setName(dom.receiverRoomNameInput.value);
+  dom.receiverRoomName.textContent = name;
+  dom.receiverRoomNameInput.value = name;
+  dom.receiverName.value = name;
+  closeNameEditor({ returnFocus: true });
+  showAlert(`Your name is now “${name}”. The sender can see it.`, {
+    tone: 'ok',
+    autoHideMs: 3500,
+    key: 'name',
+  });
+  announce(`Your name is now ${name}.`);
+}
+
 function makeReceiverHandlers(getLink) {
   return {
     onSignaling(status) {
@@ -1501,8 +1587,14 @@ function makeReceiverHandlers(getLink) {
       dom.joinPanel.hidden = true;
       dom.receiverRoom.hidden = false;
       dom.receiverRoomCode.textContent = state.code || '------';
+      const approvedName = normalizeReceiverName(message.name || dom.receiverName.value);
+      dom.receiverRoomName.textContent = approvedName;
+      dom.receiverRoomNameInput.value = approvedName;
+      dom.receiverName.value = approvedName;
+      closeNameEditor();
       setBadge(dom.receiverRoomStatus, 'Approved', 'ok');
       setSignal(dom.receiverSignal, 'ok', 'Connected');
+      updateReceiverLock(Boolean(message.locked));
       dom.receiverWaiting.hidden = Boolean(state.currentTransfer);
       if (state.currentTransfer) {
         setBadge(dom.rtBadge, 'Resuming', 'accent');
@@ -1516,7 +1608,34 @@ function makeReceiverHandlers(getLink) {
       if (message.resume?.jobId) {
         setBadge(dom.receiverRoomStatus, 'Resuming', 'accent');
       }
+      if (message.locked) {
+        showAlert('This room is locked. The sender must unlock it before new receivers can join.', {
+          tone: 'warning',
+          autoHideMs: 5000,
+          key: 'room-lock',
+        });
+      }
       hideAlert('signaling');
+    },
+    onNameChanged(name) {
+      if (state.link !== getLink()) return;
+      const next = normalizeReceiverName(name);
+      dom.receiverRoomName.textContent = next;
+      dom.receiverRoomNameInput.value = next;
+      dom.receiverName.value = next;
+    },
+    onRoomLockChanged(locked, message) {
+      if (state.link !== getLink()) return;
+      updateReceiverLock(locked);
+      const text = message || (locked
+        ? 'The sender locked the room. New receivers cannot join until it is unlocked.'
+        : 'The sender unlocked the room. New receivers can join again.');
+      showAlert(text, {
+        tone: locked ? 'warning' : 'ok',
+        autoHideMs: 5000,
+        key: 'room-lock',
+      });
+      announce(locked ? 'Room locked by the sender.' : 'Room unlocked by the sender.');
     },
     onData(data) {
       if (state.link !== getLink()) return;
@@ -1553,6 +1672,8 @@ function makeReceiverHandlers(getLink) {
       state.interruptPromise = null;
       state.phase = 'idle';
       state.link = null;
+      closeNameEditor();
+      dom.receiverRoomLock.hidden = true;
       dom.joinPanel.hidden = false;
       dom.receiverRoom.hidden = true;
       dom.offerPanel.hidden = true;
@@ -1560,13 +1681,15 @@ function makeReceiverHandlers(getLink) {
       dom.codeInput.disabled = false;
       dom.receiverName.disabled = false;
       updateConnectButton();
+      const warning = error.code === 'room-locked' || error.code === 'room-full';
       setSignal(dom.receiverSignal, 'error', 'Disconnected');
-      setStatus(dom.receiverStatus, 'error', error.message || 'The sender closed the room.');
+      setStatus(dom.receiverStatus, warning ? 'warn' : 'error', error.message || 'The sender closed the room.');
       showAlert(error.message || 'The sender closed the room.', {
-        tone: 'error',
+        tone: warning ? 'warning' : 'error',
         actionLabel: 'Back',
         onAction: () => resetReceiverFlow(),
       });
+      announce(error.message || 'The sender closed the room.');
     },
     onError(error) {
       if (state.link !== getLink()) return;
@@ -1624,8 +1747,9 @@ async function handleOffer(message) {
   if (!message || typeof message.jobId !== 'string') return;
   const size = Number(message.size);
   if (!Number.isSafeInteger(size) || size < 0) return;
-  const diskAvailable = typeof window.showSaveFilePicker === 'function';
-  const maxBytes = diskAvailable ? APP_CONFIG.maxFileSize : APP_CONFIG.memoryFallbackLimit;
+  const capabilities = await detectReceiveCapabilities();
+  state.receiveCapabilities = capabilities;
+  const maxBytes = capabilities.maxBytes;
   const tooLarge = size > maxBytes;
 
   if (state.currentTransfer) {
@@ -1654,41 +1778,72 @@ async function handleOffer(message) {
   dom.offerSize.textContent = formatBytes(size);
   const meta = [state.currentOffer.isZip ? 'ZIP package' : 'Single file'];
   if (state.currentOffer.isZip && state.currentOffer.fileCount) meta.push(`${state.currentOffer.fileCount} files`);
-  meta.push(diskAvailable ? 'Save to disk available' : 'Browser download');
+  meta.push(
+    capabilities.disk
+      ? 'Save to disk available'
+      : capabilities.opfs
+        ? 'Browser storage available'
+        : 'Browser memory only',
+  );
+  if (capabilities.opfs && capabilities.maxBytes < APP_CONFIG.maxFileSize) {
+    meta.push(`${formatBytes(capabilities.maxBytes)} available`);
+  }
   dom.offerMeta.textContent = meta.join(' · ');
   dom.offerHint.hidden = !tooLarge;
   if (tooLarge) {
     dom.offerHint.dataset.tone = 'error';
-    dom.offerHint.textContent = `This package is ${formatBytes(size)}, but this browser can accept up to ${formatBytes(maxBytes)}.`;
+    const modeLabel = capabilities.disk
+      ? 'saving to disk'
+      : capabilities.opfs
+        ? 'browser storage'
+        : 'browser memory';
+    dom.offerHint.textContent = `This package is ${formatBytes(size)}, but this browser can accept up to ${formatBytes(maxBytes)} using ${modeLabel}.`;
   }
-  dom.btnAcceptDisk.hidden = !diskAvailable;
-  dom.btnAcceptMemory.hidden = size > APP_CONFIG.memoryFallbackLimit;
-  dom.btnAcceptDisk.disabled = tooLarge;
+  dom.btnAcceptDisk.hidden = !capabilities.disk;
+  dom.btnAcceptOpfs.hidden = capabilities.disk || !capabilities.opfs;
+  dom.btnAcceptMemory.hidden = capabilities.opfs && !capabilities.disk
+    ? true
+    : size > APP_CONFIG.memoryFallbackLimit;
+  dom.btnAcceptDisk.disabled = size > APP_CONFIG.maxFileSize;
+  dom.btnAcceptOpfs.disabled = size > capabilities.maxBytes;
   dom.btnAcceptMemory.disabled = size > APP_CONFIG.memoryFallbackLimit;
   dom.btnAcceptDisk.textContent = 'Choose save location';
+  dom.btnAcceptOpfs.textContent = 'Save in browser';
   dom.btnAcceptMemory.textContent = 'Download to browser';
 }
 
 async function acceptOffer(mode) {
   const offer = state.currentOffer;
   if (!offer) return;
-  const max = mode === 'disk' ? APP_CONFIG.maxFileSize : APP_CONFIG.memoryFallbackLimit;
+  const capabilities = state.receiveCapabilities || await detectReceiveCapabilities();
+  const max = mode === 'disk'
+    ? APP_CONFIG.maxFileSize
+    : mode === 'opfs'
+      ? capabilities.maxBytes
+      : APP_CONFIG.memoryFallbackLimit;
   if (offer.size > max) {
-    showAlert(`This package is too large for the selected save mode.`, { tone: 'error' });
+    showAlert('This package is too large for the selected save mode.', { tone: 'error' });
     return;
   }
 
   let writer;
+  let opfsName = null;
   try {
     if (mode === 'disk') {
       const handle = await window.showSaveFilePicker({
         suggestedName: sanitizeFileName(offer.name),
       });
       writer = new DiskWriter(handle, offer.name, offer.mime);
+    } else if (mode === 'opfs') {
+      const root = await navigator.storage.getDirectory();
+      opfsName = `${APP_CONFIG.opfsPrefix}${Date.now()}-recv-${randomToken().slice(0, 8)}.part`;
+      const handle = await root.getFileHandle(opfsName, { create: true });
+      writer = new OpfsWriter(handle, offer.name, offer.mime, opfsName);
     } else {
       writer = new MemoryWriter(offer.name, offer.mime);
     }
   } catch (error) {
+    if (opfsName) void removeOpfsFile(opfsName);
     if (error?.name === 'AbortError') return;
     showAlert(error?.message || 'Could not open the save destination.', { tone: 'error' });
     return;
@@ -1827,7 +1982,7 @@ function applyReceiverProgress() {
   dom.rtRemaining.textContent = formatBytes(remaining);
 }
 
-function handleReceiveDone(result, offer, mode) {
+async function handleReceiveDone(result, offer, mode) {
   state.currentTransfer = null;
   state.currentOffer = null;
   state.resumeInfo = null;
@@ -1853,22 +2008,40 @@ function handleReceiveDone(result, offer, mode) {
     mode,
     url: null,
     fileHandle: result.fileHandle || null,
+    opfsName: result.opfsName || null,
   };
 
+  let downloadUrl = null;
   if (mode === 'memory' && result.blob) {
-    const url = URL.createObjectURL(result.blob);
-    state.downloadUrl = url;
-    dom.rtDownload.href = url;
+    downloadUrl = URL.createObjectURL(result.blob);
+  } else if (mode === 'opfs' && result.fileHandle) {
+    try {
+      const file = await result.fileHandle.getFile();
+      downloadUrl = URL.createObjectURL(file);
+    } catch {
+      downloadUrl = null;
+    }
+  }
+
+  if (downloadUrl) {
+    state.downloadUrl = downloadUrl;
+    dom.rtDownload.href = downloadUrl;
     dom.rtDownload.download = sanitizeFileName(offer.name);
     dom.rtDownload.textContent = 'Download file';
     dom.rtDownload.hidden = false;
-    item.url = url;
-    dom.rtHint.textContent = 'File is ready. Use the download button if it did not start.';
+    item.url = downloadUrl;
+    dom.rtHint.textContent = mode === 'opfs'
+      ? 'Saved in browser storage. Use the download button to keep a copy.'
+      : 'File is ready. Use the download button if it did not start.';
     try {
       dom.rtDownload.click();
     } catch {
       // The visible link is the fallback.
     }
+  } else if (mode === 'opfs') {
+    dom.rtDownload.hidden = true;
+    dom.rtHint.dataset.tone = 'warn';
+    dom.rtHint.textContent = 'The file was saved in browser storage but could not be opened for download. Try again or use a browser with file saving support.';
   } else {
     dom.rtDownload.hidden = true;
     dom.rtHint.textContent = 'Saved to your chosen location.';
@@ -1882,12 +2055,12 @@ function handleReceiveDone(result, offer, mode) {
 
 function trimReceivedMemory() {
   let total = state.receivedItems
-    .filter((item) => item.url)
+    .filter((item) => item.mode === 'memory' && item.url)
     .reduce((sum, item) => sum + item.size, 0);
   if (total <= APP_CONFIG.memoryFallbackLimit) return;
   for (let index = state.receivedItems.length - 1; index >= 0 && total > APP_CONFIG.memoryFallbackLimit; index -= 1) {
     const item = state.receivedItems[index];
-    if (!item.url) continue;
+    if (item.mode !== 'memory' || !item.url) continue;
     URL.revokeObjectURL(item.url);
     item.url = null;
     item.expired = true;
@@ -1903,11 +2076,17 @@ function renderReceivedItems() {
     : 'None yet';
   for (const item of state.receivedItems) {
     const row = makeEl('div', 'received-row');
-    const icon = makeEl('span', 'package-icon', item.mode === 'disk' ? 'SAVED' : 'FILE');
+    const iconLabel = item.mode === 'disk' ? 'SAVED' : item.mode === 'opfs' ? 'STORED' : 'FILE';
+    const icon = makeEl('span', 'package-icon', iconLabel);
     const main = makeEl('div', 'package-main');
+    const modeLabel = item.mode === 'disk'
+      ? 'Saved to disk'
+      : item.mode === 'opfs'
+        ? 'In browser storage'
+        : 'In browser memory';
     main.append(
       makeEl('span', 'package-name', item.name),
-      makeEl('span', 'package-meta', `${formatBytes(item.size)} · ${item.mode === 'disk' ? 'Saved to disk' : 'In browser'}`),
+      makeEl('span', 'package-meta', `${formatBytes(item.size)} · ${modeLabel}`),
     );
     row.append(icon, main);
     if (item.url) {
@@ -2021,6 +2200,9 @@ function resetReceiverFlow({ toLanding = true } = {}) {
   dom.receiverTransfer.hidden = true;
   dom.rtDownload.hidden = true;
   dom.receiverRoom.hidden = true;
+  dom.receiverRoomLock.hidden = true;
+  closeNameEditor();
+  state.receiveCapabilities = null;
   dom.joinPanel.hidden = false;
   dom.codeInput.disabled = false;
   dom.receiverName.disabled = false;
@@ -2185,9 +2367,19 @@ function wireEvents() {
   dom.btnConnect.addEventListener('click', () => void connectReceiver());
 
   dom.btnAcceptDisk.addEventListener('click', () => void acceptOffer('disk'));
+  dom.btnAcceptOpfs.addEventListener('click', () => void acceptOffer('opfs'));
   dom.btnAcceptMemory.addEventListener('click', () => void acceptOffer('memory'));
   dom.btnDeclineOffer.addEventListener('click', declineOffer);
   dom.btnCancelReceive.addEventListener('click', () => void cancelReceive());
+
+  dom.btnEditName.addEventListener('click', openNameEditor);
+  dom.nameEditor.addEventListener('submit', saveReceiverName);
+  dom.btnCancelName.addEventListener('click', () => closeNameEditor({ returnFocus: true }));
+  dom.receiverRoomNameInput.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    closeNameEditor({ returnFocus: true });
+  });
 
   dom.btnCloseQr.addEventListener('click', closeQr);
   dom.btnCopyQrLink.addEventListener('click', () => {

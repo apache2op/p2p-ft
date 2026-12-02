@@ -22,13 +22,14 @@
       </div>
     </header>
 
-    <div id="alert" class="alert" role="status" data-tone="error" hidden>
+    <div id="alert" class="alert" role="status" aria-live="polite" aria-atomic="true" data-tone="error" hidden>
       <span id="alert-message" class="alert-message"></span>
       <div class="alert-actions">
         <button id="alert-action" class="btn btn-tiny" type="button" hidden></button>
         <button id="alert-dismiss" class="icon-btn" type="button" aria-label="Dismiss message">×</button>
       </div>
     </div>
+    <div id="app-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
     <main class="app">
       <section id="view-landing" class="view landing" aria-labelledby="landing-title">
@@ -119,6 +120,7 @@
             </div>
             <div class="room-tip">
               <strong>QR joins</strong> are verified with a private room key. Manual 6-digit joins need your approval.
+              Receivers save to disk or browser storage (up to 5 GB); browsers without either use a 1 GB memory fallback.
             </div>
           </aside>
 
@@ -202,13 +204,30 @@
 
           <section id="receiver-room" class="receiver-room" hidden>
             <div class="room-banner">
-              <div>
+              <div class="room-banner-main">
                 <span class="panel-label">Connected room</span>
                 <strong id="receiver-room-code">------</strong>
+                <span class="room-member">Joined as <b id="receiver-room-name">Receiver</b></span>
               </div>
-              <span id="receiver-room-status" class="badge badge-ok">Approved</span>
-              <button id="btn-receiver-leave" class="btn btn-small btn-quiet" type="button">Leave</button>
+              <div class="room-banner-actions">
+                <span id="receiver-room-lock" class="badge badge-warn" hidden>Locked</span>
+                <span id="receiver-room-status" class="badge badge-ok">Approved</span>
+                <button id="btn-edit-name" class="btn btn-small btn-quiet" type="button"
+                        aria-expanded="false" aria-controls="name-editor">Edit name</button>
+                <button id="btn-receiver-leave" class="btn btn-small btn-quiet" type="button">Leave</button>
+              </div>
             </div>
+
+            <form id="name-editor" class="name-editor" hidden>
+              <label class="field-label" for="receiver-room-name-input">Display name</label>
+              <div class="name-editor-row">
+                <input id="receiver-room-name-input" class="text-input" type="text" maxlength="40"
+                       autocomplete="nickname" placeholder="Receiver">
+                <button id="btn-save-name" class="btn btn-small btn-primary" type="submit">Save name</button>
+                <button id="btn-cancel-name" class="btn btn-small btn-quiet" type="button">Cancel</button>
+              </div>
+              <p class="fine">The sender's receiver list updates instantly.</p>
+            </form>
 
             <div id="receiver-waiting" class="receiver-waiting">
               <span class="wait-spinner" aria-hidden="true"></span>
@@ -225,6 +244,7 @@
               <p id="offer-hint" class="hint" hidden></p>
               <div class="offer-actions">
                 <button id="btn-accept-disk" class="btn btn-primary" type="button">Choose save location</button>
+                <button id="btn-accept-opfs" class="btn btn-primary" type="button" hidden>Save in browser</button>
                 <button id="btn-accept-memory" class="btn" type="button" hidden>Download to browser</button>
                 <button id="btn-decline-offer" class="btn btn-quiet" type="button">Decline</button>
               </div>

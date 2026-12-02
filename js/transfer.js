@@ -245,6 +245,37 @@ export class DiskWriter {
 }
 
 /**
+ * A receiver-side writer backed by origin-private file system storage.
+ * It behaves like DiskWriter, but the file is kept in the browser and turned
+ * into a download link when complete. This lets phones accept large packages
+ * without holding them in RAM.
+ */
+export class OpfsWriter extends DiskWriter {
+  constructor(fileHandle, name, mime, opfsName) {
+    super(fileHandle, name, mime);
+    this.opfsName = opfsName;
+  }
+
+  getResult() {
+    return {
+      ...super.getResult(),
+      mode: 'opfs',
+      opfsName: this.opfsName,
+    };
+  }
+
+  async abort() {
+    await super.abort();
+    try {
+      const root = await navigator.storage.getDirectory();
+      await root.removeEntry(this.opfsName).catch(() => {});
+    } catch {
+      // Best effort; the periodic cleanup handles leftovers.
+    }
+  }
+}
+
+/**
  * Memory fallback writer for browsers without the File System Access API.
  * The whole file is held in memory, so this path is capped at 1 GB.
  */

@@ -11,12 +11,14 @@ The app is plain HTML, CSS, and vanilla JavaScript. There is no build step and n
 - **Multiple packages** — a sender can queue several files/folders and send them independently.
 - **1:N rooms** — up to 10 receivers, with a maximum of 4 active transfers.
 - **Sender-controlled recipients** — select packages, select receivers, send. Different packages can go to different people.
-- **Approval and room lock** — QR joins are authenticated with a private 128-bit room key; manual 6-digit joins wait for sender approval. Lock the room when everyone has joined.
-- **5 GB packages** — stream to disk on Chromium desktop. The in-memory fallback is capped at 1 GB.
+- **Approval and room lock** — QR joins are authenticated with a private 128-bit room key; manual 6-digit joins wait for sender approval. Lock or unlock the room at any time; both sides get a themed prompt and the receiver sees a persistent locked badge.
+- **Live receiver names** — receivers can rename themselves after joining, and the sender's receiver list updates immediately.
+- **Closed-room detection** — leaving sends `room-closed` to connected receivers; a heartbeat and a bounded reconnect grace period report a vanished sender instead of reconnecting forever.
+- **5 GB packages** — stream to disk on Chromium desktop, or spool into browser storage on phones. Browsers with neither use a 1 GB memory fallback.
 - **Resume on reconnect** — if the data connection drops while both pages stay open, the sender resumes from the receiver's last durably written byte.
 - **QR invite links** — the room key lives in the URL fragment, so it is not sent to the hosting server.
 - **Landing interactions** — the room mockup and its “NO UPLOAD” sticker tilt together up to 10° in 3D, and a hollow neon-green arrow cursor expands over interactive elements.
-- **Responsive editorial UI** — light/dark themes, readable type, large touch targets, reduced-motion support.
+- **Responsive editorial UI** — light/dark themes, readable type, large touch targets, reduced-motion support, and a theme-aware custom scrollbar.
 
 ## How it works
 
@@ -79,10 +81,13 @@ Control messages are JSON strings; file bytes are binary `ArrayBuffer` chunks.
 
 ### Receiving and resume
 
-The receiver has two writers:
+The receiver has three writers:
 
-- **DiskWriter** — uses the File System Access API (`showSaveFilePicker`) and streams chunks into the chosen file. This is the 5 GB path and is available on Chromium desktop.
-- **MemoryWriter** — assembles a `Blob` in memory. This is the fallback for Firefox/Safari/mobile and is capped at 1 GB.
+- **DiskWriter** — uses the File System Access API (`showSaveFilePicker`) and streams chunks into the chosen file. This is the preferred 5 GB path on Chromium desktop.
+- **OpfsWriter** — spools chunks into origin-private file system storage, then exposes the finished file as a download. Phones and browsers without the save picker use this path, so packages no longer have to fit in RAM. The offered limit is `min(5 GB, available storage quota)`.
+- **MemoryWriter** — assembles a `Blob` in memory. This is the last-resort fallback when neither disk nor OPFS is available and is capped at 1 GB.
+
+The sender list shows which mode each receiver negotiated (`Save to disk`, `Browser storage`, or `Browser memory`) and the advertised limit.
 
 Chunks are buffered briefly (about 1 MB) and written sequentially. ACKs carry both the total received and the durably written offset. On a connection drop:
 
@@ -92,6 +97,12 @@ Chunks are buffered briefly (about 1 MB) and written sequentially. ACKs carry bo
 4. The receiver reopens the partial file, truncates to the offset, and continues.
 
 Resume works while both pages remain open. A page reload loses the in-memory job state; reload resume is not part of v2.
+
+### Live room updates
+
+- **Rename** — an approved receiver can open **Edit name**, change the display name, and save. The receiver sends a `rename` control message; the sender updates the name in place and announces the change to assistive technology.
+- **Lock / unlock** — the sender broadcasts `room-lock-state` to approved receivers. Both sides show a themed, auto-dismissing prompt, and the receiver room banner keeps a **Locked** badge while the room is locked.
+- **Room closed** — leaving the sender room sends `room-closed` before the data channels close, so receivers get an immediate message. Receivers also send heartbeats; if the sender vanishes, a bounded grace period ends in "This room is closed or no longer reachable" instead of infinite reconnecting.
 
 ### Backpressure
 
@@ -109,8 +120,8 @@ Resume works while both pages remain open. A page reload loses the in-memory job
 | Drag/drop | Yes | Yes | Picker fallback |
 | Folder → ZIP in OPFS | Yes | OPFS support varies | OPFS support varies |
 | Disk streaming | Yes | No reliable directory/file stream | Limited |
-| 5 GB package | Yes | No; 1 GB memory fallback | No practical 5 GB path |
-| Resume after reconnect | Yes | Yes (memory fallback) | Yes (memory fallback) |
+| 5 GB package | Yes, streamed to disk | Up to 5 GB when OPFS is available; otherwise 1 GB memory | Up to 5 GB when OPFS is available; otherwise 1 GB memory |
+| Resume after reconnect | Yes | Yes | Yes |
 
 Hard limits:
 
@@ -118,10 +129,10 @@ Hard limits:
 - 4 active transfers.
 - 5 GB per package.
 - 1,000 files per ZIP.
-- 1 GB in-memory fallback.
+- 1 GB in-memory fallback when neither disk nor OPFS is available.
 - 1 file/ZIP delivered per package.
 
-The 5 GB path depends on browser storage quota for the sender's OPFS ZIP and the receiver's free disk space. Both are checked/reported as errors.
+The 5 GB path depends on browser storage quota for the sender's OPFS ZIP and the receiver's disk or OPFS quota. The receiver limit shown in the sender list is the negotiated value; OPFS limits come from `navigator.storage.estimate()`.
 
 ## Security notes
 
@@ -181,13 +192,15 @@ Edit `js/config.js`:
 | `maxActiveTransfers` | `4` | Concurrent sender jobs. |
 | `maxFileSize` / `maxPackageSize` | `5 GB` | Package caps. |
 | `maxFilesPerPackage` | `1000` | ZIP file cap. |
-| `memoryFallbackLimit` | `1 GB` | Non-disk receiver cap. |
+| `memoryFallbackLimit` | `1 GB` | Last-resort in-memory receiver cap. |
 | `chunkSize` | `64 KB` | Data-channel chunk size. |
 | `highWaterMark` / `lowWaterMark` | `4 MB` / `1 MB` | Backpressure. |
 | `ackBytes` / `ackIntervalMs` | `1 MB` / `500 ms` | Receiver ACK cadence. |
 | `offerTimeoutMs` | `120 s` | How long a receiver has to accept an offer. |
 | `completeTimeoutMs` | `120 s` | How long the sender waits for final confirmation. |
 | `reconnectMaxAttempts` | `8` | Receiver reconnect attempts. |
+| `reconnectGraceMs` | `12 s` | How long a dropped receiver waits for the sender before reporting the room closed. |
+| `heartbeatIntervalMs` / `heartbeatTimeoutMs` | `4 s` / `12 s` | Receiver pings and dead-sender detection. |
 | `peer` | `{ debug: 0 }` | PeerJS options. Leave host/port/path unset for PeerJS cloud. |
 | `turn.credentialsUrl` | `./turn-credentials.json` | TURN credential endpoint generated at deploy time. |
 | `turn.iceServers` | `[]` | Static RTCIceServer array from any TURN provider. |
@@ -297,6 +310,16 @@ These checks were run during v2 development in Chromium through the OpenCode bro
 | 23 | Turnix credential relay: TURN allocation produced multiple relay ICE candidates | Pass (7 relay candidates, eu-central) |
 | 24 | GitHub Actions TURN deployment keeps `TURNIX_API_TOKEN` only in repository secrets | Pass (workflow only reads the secret) |
 | 25 | Forced relay end-to-end: 128 KB file through Turnix, direct candidates disabled | Pass (SHA-256 matched) |
+| 26 | Receiver capability labels: disk / browser storage / memory, with negotiated limits | Pass (disk and OPFS observed) |
+| 27 | OPFS receiver path: 128 KB file saved in browser storage and downloaded | Pass (SHA-256 matched) |
+| 28 | Receiver rename after approval updates the sender list live | Pass |
+| 29 | Lock and unlock prompts appear on sender and receiver with themed tones | Pass |
+| 30 | Sender leaves: connected receiver gets `room-closed` immediately | Pass (50 ms) |
+| 31 | Sender tab closes abruptly: heartbeat + grace reports the room unavailable | Pass (~23 s, no infinite reconnect) |
+| 32 | Nonexistent room code reports closed/missing instead of reconnecting | Pass |
+| 33 | 375 px receiver room, name editor, lock alert, and offer panel: no horizontal overflow | Pass |
+| 34 | Lighthouse receiver view: Accessibility 100, Best Practices 100, SEO 100 | Pass |
+| 35 | Custom themed scrollbar in light and dark schemes | Implemented with theme variables; WebKit and Firefox rules |
 
 Notes:
 
@@ -338,7 +361,8 @@ vendor/
 - No page-reload resume.
 - No checksum verification.
 - No folder save on non-Chromium receivers; they receive a ZIP (or a single file) instead.
-- 5 GB is not practical on Firefox/Safari/mobile; the app negotiates a 1 GB memory limit there.
+- Browsers without File System Access or OPFS fall back to a 1 GB in-memory receiver. OPFS-based 5 GB transfers also depend on the browser's storage quota and may require freeing space.
+- The sender's browser storage quota and the receiver's disk/OPFS quota must both be large enough for 5 GB packages.
 - Public PeerJS signaling has no SLA.
 - A 6-digit manual code is still guessable; approval and room lock are the mitigations.
 - Background tabs are throttled by browsers. Keep both tabs visible.

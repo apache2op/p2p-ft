@@ -36,6 +36,9 @@ export const APP_CONFIG = {
   reconnectMaxAttempts: 8,
   reconnectBaseDelayMs: 1000,
   reconnectMaxDelayMs: 15000,
+  reconnectGraceMs: 12000,
+  heartbeatIntervalMs: 4000,
+  heartbeatTimeoutMs: 12000,
   resumeHoldMs: 5 * 60 * 1000,
 
   // OPFS

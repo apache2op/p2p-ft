@@ -2,6 +2,7 @@ import { APP_CONFIG, PROTOCOL_VERSION } from './config.js';
 import { buildPeerOptions, loadIceServers } from './turn.js';
 import {
   createId,
+  detectReceiveCapabilities,
   hmacProof,
   isValidCode,
   normalizeReceiverName,
@@ -22,7 +23,7 @@ const PEER_ERROR_MESSAGES = {
   'browser-incompatible': 'This browser does not support WebRTC data channels.',
   'invalid-id': 'The room code is invalid. Please try again.',
   'unavailable-id': 'That room code is already in use. Please try again.',
-  'peer-unavailable': 'No sender found with that code. Check the code and make sure the sender is still on this page.',
+  'peer-unavailable': 'This room doesn\'t exist or has already closed. Check the code, or ask the sender to create a new room.',
   network: 'Cannot reach the signaling server. Check your connection and try again.',
   'server-error': 'The signaling server returned an error. Please try again.',
   'socket-error': 'The signaling connection failed. Please try again.',
@@ -286,6 +287,18 @@ export class SenderRoom {
         return;
       }
       if (entry.token && this.receivers.get(entry.token)?.status === 'approved') {
+        if (message.type === 'ping') {
+          this._sendConnectionMessage(entry.conn, {
+            v: PROTOCOL_VERSION,
+            type: 'pong',
+            t: message.t,
+          });
+          return;
+        }
+        if (message.type === 'rename') {
+          this._handleRename(entry, message);
+          return;
+        }
         this.handlers.onData?.(entry.token, data);
       }
     });
@@ -336,7 +349,7 @@ export class SenderRoom {
       this._sendConnectionMessage(entry.conn, {
         v: PROTOCOL_VERSION,
         type: 'room-locked',
-        message: 'The sender locked this room.',
+        message: 'This room is locked by the sender. Ask them to unlock it, then try again.',
       });
       setTimeout(() => this._closeEntry(entry, 'room-locked'), 150);
       return;
@@ -397,12 +410,28 @@ export class SenderRoom {
     this.handlers.onReceiverApproved?.(this._snapshot(receiver), resume);
   }
 
+  _handleRename(entry, message) {
+    if (this.destroyed || entry.closed) return;
+    const receiver = this.receivers.get(entry.token);
+    if (!receiver || receiver.status !== 'approved') return;
+    const name = normalizeReceiverName(message.name);
+    if (name === receiver.name) return;
+    receiver.name = name;
+    this._sendConnectionMessage(receiver.conn, {
+      v: PROTOCOL_VERSION,
+      type: 'name-updated',
+      name,
+    });
+    this.handlers.onReceiverRenamed?.(this._snapshot(receiver));
+  }
+
   _sendApproved(receiver, resume = null) {
     this._sendConnectionMessage(receiver.conn, {
       v: PROTOCOL_VERSION,
       type: 'approved',
       token: receiver.token,
       name: receiver.name,
+      locked: this.locked,
       resume: resume || null,
     });
   }
@@ -471,6 +500,18 @@ export class SenderRoom {
 
   setLocked(locked) {
     this.locked = Boolean(locked);
+    const message = this.locked
+      ? 'The sender locked the room. New receivers cannot join until it is unlocked.'
+      : 'The sender unlocked the room. New receivers can join again.';
+    for (const receiver of this.receivers.values()) {
+      if (receiver.status !== 'approved' || !receiver.conn) continue;
+      this._sendConnectionMessage(receiver.conn, {
+        v: PROTOCOL_VERSION,
+        type: 'room-lock-state',
+        locked: this.locked,
+        message,
+      });
+    }
     this.handlers.onLockChanged?.(this.locked);
     return this.locked;
   }
@@ -564,24 +605,38 @@ export class SenderRoom {
       clearTimeout(this._signalingTimer);
       this._signalingTimer = null;
     }
+    for (const receiver of this.receivers.values()) {
+      if (!receiver.conn) continue;
+      this._sendConnectionMessage(receiver.conn, {
+        v: PROTOCOL_VERSION,
+        type: 'room-closed',
+        message: 'The sender closed this room. Ask them to create a new room.',
+      });
+    }
     for (const entry of this.connections.values()) {
       entry.closed = true;
       if (entry.authTimer) clearTimeout(entry.authTimer);
-      try {
-        entry.conn?.close();
-      } catch {
-        // ignore
-      }
+      // Give the room-closed message a moment to reach the receivers before
+      // the data channels and signaling peer go away.
+      setTimeout(() => {
+        try {
+          entry.conn?.close();
+        } catch {
+          // ignore
+        }
+      }, 120);
     }
     this.connections.clear();
     this.receivers.clear();
     const peer = this.peer;
     this.peer = null;
-    try {
-      peer?.destroy();
-    } catch {
-      // ignore
-    }
+    setTimeout(() => {
+      try {
+        peer?.destroy();
+      } catch {
+        // ignore
+      }
+    }, 220);
   }
 }
 
@@ -614,6 +669,11 @@ export class ReceiverLink {
     this._connectTimer = null;
     this._signalingTimer = null;
     this._connecting = false;
+    this._peerGoneStrikes = 0;
+    this._roomGoneTimer = null;
+    this._heartbeatTimer = null;
+    this._lastInboundAt = 0;
+    this._lastHeartbeatCheck = 0;
   }
 
   async start() {
@@ -648,7 +708,11 @@ export class ReceiverLink {
         this.handlers.onStatus?.('error', { error: normalized });
         throw normalized;
       }
-      if (normalized.code === 'peer-unavailable' || normalized.code === 'network' || normalized.code === 'timeout') {
+      if (normalized.code === 'peer-unavailable') {
+        this._handlePeerUnavailable(normalized);
+        return;
+      }
+      if (normalized.code === 'network' || normalized.code === 'timeout') {
         this._scheduleReconnect(normalized);
         return;
       }
@@ -657,6 +721,22 @@ export class ReceiverLink {
       return;
     }
     this._connecting = false;
+  }
+
+  _handlePeerUnavailable(error) {
+    if (this.destroyed || this.fatal) return;
+    // A missing PeerJS id is definitive: the sender's room no longer exists.
+    // Allow one quick retry for a signaling blip, then report the room as closed
+    // instead of looping through the full reconnect schedule.
+    this._peerGoneStrikes += 1;
+    if (this._peerGoneStrikes >= 2) {
+      this._fatal(
+        'This room is closed or no longer exists. Ask the sender to create a new room.',
+        'room-closed',
+      );
+      return;
+    }
+    this._scheduleReconnect(error);
   }
 
   _createPeer() {
@@ -716,7 +796,7 @@ export class ReceiverLink {
           return;
         }
         if (normalized.code === 'peer-unavailable') {
-          this._scheduleReconnect(normalized);
+          this._handlePeerUnavailable(normalized);
           return;
         }
         if (normalized.code === 'network' || normalized.code === 'server-error' || normalized.code === 'socket-error') {
@@ -819,6 +899,7 @@ export class ReceiverLink {
 
   async _handleData(data) {
     if (this.destroyed) return;
+    this._lastInboundAt = Date.now();
     if (typeof data === 'string') {
       const message = parseControl(data);
       if (!message) return;
@@ -827,33 +908,56 @@ export class ReceiverLink {
         await this._sendHello(message.nonce);
         return;
       }
+      if (message.type === 'pong') {
+        return;
+      }
       if (message.type === 'approved') {
         if (this._challengeTimer) clearTimeout(this._challengeTimer);
         this._challengeTimer = null;
         this.status = 'approved';
         this.approved = true;
         this.reconnectAttempts = 0;
+        this._peerGoneStrikes = 0;
+        if (this._roomGoneTimer) {
+          clearTimeout(this._roomGoneTimer);
+          this._roomGoneTimer = null;
+        }
         if (this._reconnectTimer) {
           clearTimeout(this._reconnectTimer);
           this._reconnectTimer = null;
         }
+        if (message.name) this.name = normalizeReceiverName(message.name);
+        this._startHeartbeat();
         this.handlers.onApproved?.(message);
         return;
       }
       if (message.type === 'declined') {
-        this._fatal(message.message || 'The sender declined the connection.');
+        this._fatal(message.message || 'The sender declined the connection.', 'declined');
         return;
       }
       if (message.type === 'room-locked') {
-        this._fatal(message.message || 'The sender locked this room.');
+        this._fatal(message.message || 'This room is locked by the sender. Ask them to unlock it, then try again.', 'room-locked');
         return;
       }
       if (message.type === 'room-full') {
-        this._fatal(message.message || 'This room is full.');
+        this._fatal(message.message || 'This room is full.', 'room-full');
+        return;
+      }
+      if (message.type === 'room-closed') {
+        this._fatal(message.message || 'The sender closed this room.', 'room-closed');
         return;
       }
       if (message.type === 'revoked') {
-        this._fatal(message.message || 'The sender removed you from the room.');
+        this._fatal(message.message || 'The sender removed you from the room.', 'revoked');
+        return;
+      }
+      if (message.type === 'name-updated') {
+        this.name = normalizeReceiverName(message.name);
+        this.handlers.onNameChanged?.(this.name);
+        return;
+      }
+      if (message.type === 'room-lock-state') {
+        this.handlers.onRoomLockChanged?.(Boolean(message.locked), message.message);
         return;
       }
       this.handlers.onData?.(data);
@@ -877,13 +981,17 @@ export class ReceiverLink {
         return;
       }
     }
-    const capabilities = {
-      disk: typeof window.showSaveFilePicker === 'function',
-      opfs: Boolean(navigator.storage?.getDirectory),
-      maxBytes: typeof window.showSaveFilePicker === 'function'
-        ? APP_CONFIG.maxFileSize
-        : APP_CONFIG.memoryFallbackLimit,
-    };
+    let capabilities;
+    try {
+      capabilities = await detectReceiveCapabilities();
+    } catch {
+      capabilities = {
+        mode: 'memory',
+        disk: false,
+        opfs: false,
+        maxBytes: APP_CONFIG.memoryFallbackLimit,
+      };
+    }
     try {
       await this.handlers.prepareResume?.();
     } catch {
@@ -905,6 +1013,7 @@ export class ReceiverLink {
 
   _handleConnectionClosed(reason = 'The connection closed.') {
     if (this.destroyed || this.fatal) return;
+    this._stopHeartbeat();
     if (this._connectTimer) {
       clearTimeout(this._connectTimer);
       this._connectTimer = null;
@@ -917,9 +1026,54 @@ export class ReceiverLink {
     this.conn = null;
     if (this.status === 'approved' || this.approved) {
       this.status = 'reconnecting';
+      this._startRoomGoneTimer();
       this.handlers.onDisconnected?.(reason);
     }
     this._scheduleReconnect(new SessionError('connection-closed', reason));
+  }
+
+  _startRoomGoneTimer() {
+    if (this._roomGoneTimer || this.destroyed || this.fatal) return;
+    this._roomGoneTimer = setTimeout(() => {
+      this._roomGoneTimer = null;
+      if (this.destroyed || this.fatal || this.status === 'approved') return;
+      this._fatal(
+        'This room is closed or no longer reachable. Ask the sender to create a new room.',
+        'room-closed',
+      );
+    }, APP_CONFIG.reconnectGraceMs);
+  }
+
+  _startHeartbeat() {
+    this._stopHeartbeat();
+    this._lastInboundAt = Date.now();
+    this._lastHeartbeatCheck = Date.now();
+    this._heartbeatTimer = setInterval(() => {
+      if (this.destroyed || this.fatal || this.status !== 'approved') return;
+      const now = Date.now();
+      // Background tabs throttle timers. If this check ran much later than
+      // expected, treat the gap as a pause rather than a dead sender.
+      if (now - this._lastHeartbeatCheck > APP_CONFIG.heartbeatIntervalMs * 2.5) {
+        this._lastInboundAt = now;
+      }
+      this._lastHeartbeatCheck = now;
+      if (this.dc?.readyState === 'open') {
+        try {
+          this.sendControl({ v: PROTOCOL_VERSION, type: 'ping', t: now });
+        } catch {
+          // The close handler will take over.
+        }
+      }
+      if (now - this._lastInboundAt > APP_CONFIG.heartbeatTimeoutMs) {
+        this._handleConnectionClosed('The sender stopped responding.');
+      }
+    }, APP_CONFIG.heartbeatIntervalMs);
+  }
+
+  _stopHeartbeat() {
+    if (!this._heartbeatTimer) return;
+    clearInterval(this._heartbeatTimer);
+    this._heartbeatTimer = null;
   }
 
   _scheduleReconnect(error) {
@@ -957,11 +1111,11 @@ export class ReceiverLink {
     }, 1200);
   }
 
-  _fatal(message) {
+  _fatal(message, code = 'declined') {
     if (this.destroyed) return;
     this.fatal = true;
     this.status = 'error';
-    this.handlers.onFatal?.(new SessionError('declined', message));
+    this.handlers.onFatal?.(new SessionError(code, message));
     this.destroy();
   }
 
@@ -974,6 +1128,20 @@ export class ReceiverLink {
 
   sendControl(message) {
     this.send(JSON.stringify(message));
+  }
+
+  setName(name) {
+    const next = normalizeReceiverName(name);
+    if (next === this.name) return next;
+    this.name = next;
+    if (this.status === 'approved' && this.dc?.readyState === 'open') {
+      try {
+        this.sendControl({ v: PROTOCOL_VERSION, type: 'rename', name: next });
+      } catch {
+        // The name is part of the next hello when the connection returns.
+      }
+    }
+    return next;
   }
 
   reconnectNow() {
@@ -1017,6 +1185,9 @@ export class ReceiverLink {
     if (this._signalingTimer) clearTimeout(this._signalingTimer);
     if (this._challengeTimer) clearTimeout(this._challengeTimer);
     if (this._connectTimer) clearTimeout(this._connectTimer);
+    if (this._roomGoneTimer) clearTimeout(this._roomGoneTimer);
+    this._roomGoneTimer = null;
+    this._stopHeartbeat();
     this._cleanupPeer();
     this.status = 'closed';
   }

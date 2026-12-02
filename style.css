@@ -23,6 +23,9 @@
   --ok-soft: #e0efe4;
   --shadow: 0 14px 38px rgba(23, 23, 19, 0.08);
   --shadow-soft: 0 2px 0 rgba(23, 23, 19, 0.03);
+  --scrollbar-track: #e7e2d6;
+  --scrollbar-thumb: #b9b1a0;
+  --scrollbar-thumb-hover: #b6e33c;
   --radius: 18px;
   --radius-sm: 11px;
   --font-ui: "Avenir Next", "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -56,6 +59,9 @@
     --ok-soft: #1b3326;
     --shadow: 0 20px 50px rgba(0, 0, 0, 0.34);
     --shadow-soft: 0 1px 0 rgba(255, 255, 255, 0.02);
+    --scrollbar-track: #0b0b09;
+    --scrollbar-thumb: #4b4a41;
+    --scrollbar-thumb-hover: #c8f45a;
   }
 }
 
@@ -68,6 +74,46 @@
 html {
   min-height: 100%;
   scroll-behavior: smooth;
+}
+
+/* Custom theme scrollbar. Keep it visible for keyboard and touch users. */
+@supports not selector(::-webkit-scrollbar) {
+  html {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
+}
+
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+  border-left: 1px solid var(--line);
+}
+
+::-webkit-scrollbar-thumb {
+  min-height: 42px;
+  border: 3px solid var(--scrollbar-track);
+  border-radius: 999px;
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: var(--accent-strong);
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: var(--scrollbar-track);
 }
 
 body {
@@ -837,6 +883,7 @@ h2 {
 
 .alert {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 14px;
@@ -866,6 +913,7 @@ h2 {
 }
 
 .alert-message {
+  flex: 1 1 220px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -875,6 +923,7 @@ h2 {
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
+  margin-left: auto;
 }
 
 /* ---------- sender ---------- */
@@ -1006,6 +1055,7 @@ h2 {
 .receiver-sub {
   color: var(--muted);
   font-size: 0.7rem;
+  overflow-wrap: anywhere;
 }
 
 .receiver-remove {
@@ -1510,22 +1560,74 @@ h2 {
 
 .room-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 10px 14px;
   padding-bottom: 16px;
   border-bottom: 1px solid var(--line);
 }
 
-.room-banner > div {
+.room-banner-main {
   display: grid;
-  flex: 1;
+  flex: 1 1 150px;
+  min-width: 0;
   gap: 2px;
+}
+
+.room-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
 }
 
 .room-banner strong {
   font-family: var(--font-mono);
   font-size: 1.35rem;
   letter-spacing: 0.08em;
+}
+
+.room-member {
+  color: var(--muted);
+  font-size: 0.76rem;
+  overflow-wrap: anywhere;
+}
+
+.room-member b {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.name-editor {
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.name-editor .fine {
+  margin: 8px 0 0;
+}
+
+.name-editor-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.name-editor-row .text-input {
+  flex: 1 1 190px;
+  width: auto;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.name-editor-row .btn {
+  flex: 0 0 auto;
 }
 
 .receiver-waiting {
@@ -1993,7 +2095,17 @@ h2 {
     flex-wrap: wrap;
   }
 
-  .room-banner > div {
+  .room-banner-main {
+    flex-basis: 100%;
+  }
+
+  .room-banner-actions {
+    width: 100%;
+    justify-content: flex-start;
+    margin-left: 0;
+  }
+
+  .name-editor-row .text-input {
     flex-basis: 100%;
   }
 
@@ -2018,6 +2130,15 @@ h2 {
   .receiver-row,
   .pending-row {
     gap: 7px;
+  }
+
+  .alert-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .name-editor-row .btn {
+    flex: 1 1 auto;
   }
 }
 

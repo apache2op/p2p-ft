@@ -120,6 +120,44 @@ export function normalizeReceiverName(name) {
   return value.slice(0, APP_CONFIG.maxReceiverNameLength) || 'Receiver';
 }
 
+/**
+ * Work out how this browser can save an incoming package.
+ *
+ * - disk: File System Access API, streamed straight to the chosen folder.
+ * - opfs: origin-private storage, spooled to disk and downloaded when done.
+ * - memory: the old in-memory fallback, capped at 1 GB.
+ *
+ * OPFS is used on phones and other browsers without showSaveFilePicker so
+ * large packages no longer have to fit in RAM.
+ */
+export async function detectReceiveCapabilities() {
+  const disk = typeof window.showSaveFilePicker === 'function';
+  const opfs = Boolean(navigator.storage?.getDirectory)
+    && typeof FileSystemFileHandle !== 'undefined'
+    && typeof FileSystemFileHandle.prototype.createWritable === 'function';
+  const mode = disk ? 'disk' : opfs ? 'opfs' : 'memory';
+  const capabilities = {
+    mode,
+    disk,
+    opfs,
+    maxBytes: mode === 'memory' ? APP_CONFIG.memoryFallbackLimit : APP_CONFIG.maxFileSize,
+  };
+
+  if (mode === 'opfs') {
+    try {
+      const estimate = await navigator.storage.estimate();
+      if (Number.isFinite(estimate?.quota)) {
+        const available = Math.max(0, estimate.quota - (estimate.usage || 0));
+        capabilities.maxBytes = Math.min(APP_CONFIG.maxFileSize, available);
+      }
+    } catch {
+      // Keep the 5 GB ceiling when the browser cannot report a quota.
+    }
+  }
+
+  return capabilities;
+}
+
 export function formatBytes(bytes, decimals = 1) {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
