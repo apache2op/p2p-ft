@@ -181,6 +181,67 @@ Edit `js/config.js`:
 | `completeTimeoutMs` | `120 s` | How long the sender waits for final confirmation. |
 | `reconnectMaxAttempts` | `8` | Receiver reconnect attempts. |
 | `peer` | `{ debug: 0 }` | PeerJS options. Leave host/port/path unset for PeerJS cloud. |
+| `turn.credentialsUrl` | empty | Credential-scoped TURN API URL (recommended; see below). |
+| `turn.iceServers` | `[]` | Static RTCIceServer array from any TURN provider. |
+| `turn.stunServers` | Google + Cloudflare | STUN servers added to every connection. |
+| `turn.fallbackIceServers` | PeerJS public TURN | Last-resort shared relay; often blocked. |
+
+### TURN relay setup (required on many mobile networks)
+
+Direct WebRTC works on friendly networks, but mobile carriers, hotel/campus Wi-Fi, symmetric NAT, and CGNAT often block peer-to-peer UDP. Those networks need a **TURN relay**. The shared PeerJS TURN server on port 3478 is frequently rate-limited or blocked and is only a best-effort fallback.
+
+The app supports two TURN configurations:
+
+**Option A — Metered Open Relay (easiest, 20 GB/month free)**
+
+1. Create a free account at <https://www.metered.ca/tools/openrelay>.
+2. Create a TURN credential and copy its **credential-scoped API URL** (not your account secret key).
+3. Put it in `js/config.js`:
+
+```js
+turn: {
+  credentialsUrl:
+    'https://<your-app>.metered.live/api/v1/turn/credentials?apiKey=<credential-api-key>',
+  iceServers: [],
+  // ...
+},
+```
+
+The credential API key only exposes that one credential and is safe to use in front-end code. Rotate or revoke it in the Metered dashboard if needed. Metered includes TURN over UDP, TCP, and TLS on ports 80/443.
+
+**Option B — Cloudflare Realtime TURN**
+
+Cloudflare Realtime TURN includes 1 TB/month free. It requires a small server-side credential endpoint because its TURN key/API token must not be exposed. Point `turn.credentialsUrl` at a Worker or serverless function that returns either an ICE server array or:
+
+```json
+{ "iceServers": [ /* Cloudflare TURN entries */ ] }
+```
+
+**Option C — self-hosted coturn**
+
+Set `turn.iceServers` to your coturn URLs, including TLS/TCP on 443 for restrictive networks:
+
+```js
+turn: {
+  credentialsUrl: '',
+  iceServers: [
+    {
+      urls: [
+        'turn:turn.example.com:3478',
+        'turn:turn.example.com:3478?transport=tcp',
+        'turns:turn.example.com:443?transport=tcp',
+      ],
+      username: '...',
+      credential: '...',
+    },
+  ],
+  // ...
+},
+```
+
+The old public `openrelayproject` credentials are no longer reliable. Do not use them for production.
+
+After adding a relay, test from two networks (for example, phone on mobile data and desktop on Wi-Fi). The receiver's error should no longer be “Could not establish a direct connection.”
 
 ### Self-hosted PeerServer
 
@@ -224,6 +285,8 @@ These checks were run during v2 development in Chromium through the OpenCode bro
 | 18 | Landing card (including the “NO UPLOAD” sticker): ±10° tilt follows pointer; returns flat on leave | Pass |
 | 19 | Custom cursor: hollow neon-green outline, same arrow shape, no trail, expands over the card, hides over text inputs, restores native cursor in QR dialog | Pass |
 | 20 | Lighthouse sender view: Accessibility 100, Best Practices 100, SEO 100 | Pass |
+| 21 | Public TURN audit: PeerJS shared TURN and retired Open Relay endpoints produced no relay candidates | Confirmed failure |
+| 22 | TURN credentials URL / static ICE configuration is loaded before PeerJS creation | Pass (mocked endpoint) |
 
 Notes:
 
@@ -241,6 +304,7 @@ js/
   config.js             # limits, timeouts, PeerJS options
   utils.js              # codes, keys, HMAC, paths, formatting
   effects.js            # landing 3D tilt and custom cursor
+  turn.js               # ICE/TURN configuration loading
   zip.js                # drag/drop traversal, OPFS ZIP building
   session.js            # SenderRoom, ReceiverLink, approval, reconnect
   transfer.js           # resume-aware sender, disk/memory writers
@@ -263,6 +327,7 @@ vendor/
 - Background tabs are throttled by browsers. Keep both tabs visible.
 - OPFS ZIP creation needs free browser storage and can take time for large folders.
 - The custom cursor and 3D tilt run only on fine-pointer devices without reduced-motion preference; form fields keep the native text cursor.
+- Mobile/CGNAT networks need a TURN relay. Configure `turn.credentialsUrl` or `turn.iceServers`; the shared PeerJS fallback is not dependable.
 
 ## Credits
 
