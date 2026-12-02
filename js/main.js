@@ -809,8 +809,8 @@ async function shareQrLink() {
   if (typeof navigator.share === 'function') {
     try {
       await navigator.share({
-        title: 'P2P Drop',
-        text: `Join my P2P Drop room ${state.code}`,
+        title: 'p2p direct',
+        text: `Join my p2p direct room ${state.code}`,
         url,
       });
       return;

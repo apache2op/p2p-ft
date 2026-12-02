@@ -1,5 +1,5 @@
 export const APP_CONFIG = {
-  appName: 'P2P Drop',
+  appName: 'p2p direct',
   version: 2,
 
   // Room identity
