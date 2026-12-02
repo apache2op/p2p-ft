@@ -57,17 +57,24 @@ async function cloudflareCredentials(env) {
   return response.json();
 }
 
-async function turnixCredentials(env) {
+async function turnixCredentials(env, clientIp) {
   const token = env.TURNIX_API_TOKEN;
   if (!token) throw new Error('Turnix API token is not configured.');
 
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+  // Turnix uses the end-user IP for nearest-region routing. Without this
+  // header the Worker's own IP would be used.
+  if (clientIp) headers['X-TURN-CLIENT-IP'] = clientIp;
+
   const response = await fetch('https://turnix.io/api/v1/credentials/ice', {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({}),
+    headers,
+    // Turnix defaults to a 30-second TTL. A file transfer can last much
+    // longer, so request a full day.
+    body: JSON.stringify({ ttl: 86400 }),
   });
   if (!response.ok) {
     throw new Error(`Turnix returned ${response.status}.`);
@@ -89,9 +96,13 @@ export default {
     }
 
     const provider = String(env.TURN_PROVIDER || 'cloudflare').toLowerCase();
+    const clientIp =
+      request.headers.get('CF-Connecting-IP') ||
+      (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+      null;
     try {
       const data = provider === 'turnix'
-        ? await turnixCredentials(env)
+        ? await turnixCredentials(env, clientIp)
         : await cloudflareCredentials(env);
       const iceServers = data.iceServers || data?.v?.iceServers;
       if (!Array.isArray(iceServers) || iceServers.length === 0) {
