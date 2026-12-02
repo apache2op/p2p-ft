@@ -190,32 +190,33 @@ Edit `js/config.js`:
 
 Direct WebRTC works on friendly networks, but mobile carriers, hotel/campus Wi-Fi, symmetric NAT, and CGNAT often block peer-to-peer UDP. Those networks need a **TURN relay**. The shared PeerJS TURN server on port 3478 is frequently rate-limited or blocked and is only a best-effort fallback.
 
-The app supports two TURN configurations:
+Two free, no-credit-card options are supported:
 
-**Option A — Metered Open Relay (easiest, 20 GB/month free)**
+**Option A — Cloudflare Realtime TURN (1 TB/month free, no card)**
 
-1. Create a free account at <https://www.metered.ca/tools/openrelay>.
-2. Create a TURN credential and copy its **credential-scoped API URL** (not your account secret key).
-3. Put it in `js/config.js`:
+Cloudflare requires a tiny credential broker because the TURN key/API token must not be exposed. This repository includes a ready-to-deploy Worker at [`cloudflare/turn-worker.js`](cloudflare/turn-worker.js) and step-by-step instructions in [`cloudflare/README.md`](cloudflare/README.md).
+
+1. Create a free Cloudflare account (the free plan does not require a card).
+2. Create a Realtime TURN key and copy the **Turn Token ID** and **API Token**.
+3. Deploy the Worker and add the three environment variables.
+4. Put the Worker URL in `js/config.js`:
 
 ```js
 turn: {
-  credentialsUrl:
-    'https://<your-app>.metered.live/api/v1/turn/credentials?apiKey=<credential-api-key>',
+  credentialsUrl: 'https://p2p-drop-turn.<your-subdomain>.workers.dev',
   iceServers: [],
   // ...
 },
 ```
 
-The credential API key only exposes that one credential and is safe to use in front-end code. Rotate or revoke it in the Metered dashboard if needed. Metered includes TURN over UDP, TCP, and TLS on ports 80/443.
+**Option B — Turnix (10 GB/month free, no card)**
 
-**Option B — Cloudflare Realtime TURN**
+Turnix explicitly offers a free plan without a credit card. Create a project and a project API token, then deploy the same Worker with:
 
-Cloudflare Realtime TURN includes 1 TB/month free. It requires a small server-side credential endpoint because its TURN key/API token must not be exposed. Point `turn.credentialsUrl` at a Worker or serverless function that returns either an ICE server array or:
+- `TURN_PROVIDER` = `turnix`
+- `TURNIX_API_TOKEN` = your project token
 
-```json
-{ "iceServers": [ /* Cloudflare TURN entries */ ] }
-```
+Point `turn.credentialsUrl` at the Worker URL. Keep the Turnix token server-side.
 
 **Option C — self-hosted coturn**
 
@@ -239,9 +240,9 @@ turn: {
 },
 ```
 
-The old public `openrelayproject` credentials are no longer reliable. Do not use them for production.
+The old public `openrelayproject` credentials are no longer reliable. Do not use them for production. Metered's larger free tier now generally requires a card; Cloudflare or Turnix are the no-card paths.
 
-After adding a relay, test from two networks (for example, phone on mobile data and desktop on Wi-Fi). The receiver's error should no longer be “Could not establish a direct connection.”
+After adding a relay, test from two networks (for example, phone on mobile data and desktop on Wi-Fi). The receiver's error should no longer be “Could not establish a direct connection.” See [`cloudflare/README.md`](cloudflare/README.md) for the complete setup.
 
 ### Self-hosted PeerServer
 

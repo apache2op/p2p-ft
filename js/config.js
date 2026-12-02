@@ -46,19 +46,19 @@ export const APP_CONFIG = {
   // Direct WebRTC fails on many mobile and corporate networks (symmetric NAT,
   // UDP blocking, CGNAT). A TURN relay is required for those networks.
   //
-  // Easiest production fix: create a free Metered TURN credential at
-  // https://www.metered.ca/tools/openrelay and paste its credential-scoped
-  // API URL here, for example:
+  // No-card free options:
+  //   - Cloudflare Realtime TURN (1 TB/month) via the Worker in
+  //     cloudflare/turn-worker.js
+  //   - Turnix (10 GB/month) through the same Worker
   //
-  //   credentialsUrl:
-  //     'https://<your-app>.metered.live/api/v1/turn/credentials?apiKey=<key>',
+  // Deploy the Worker, then paste its URL here:
   //
-  // That API key only grants access to that one TURN credential. You can also
+  //   credentialsUrl: 'https://p2p-drop-turn.<your-subdomain>.workers.dev',
+  //
+  // The Worker URL is public; the TURN secret stays in the Worker. You can also
   // paste a static `iceServers` array from any TURN provider, or point
-  // `credentialsUrl` at a small serverless endpoint that returns either an
-  // array or `{ iceServers: [...] }`.
-  //
-  // Metered's Open Relay free tier includes 20 GB/month.
+  // `credentialsUrl` at a serverless endpoint that returns either an array or
+  // `{ iceServers: [...] }`.
   turn: {
     credentialsUrl: '',
     iceServers: [],
