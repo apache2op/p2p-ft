@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -45,6 +45,12 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: dist
+
+      # Artifact metadata can take a moment to become visible to the Pages
+      # deployment API. A short pause avoids "No artifacts named github-pages"
+      # failures on busy runners.
+      - name: Wait for artifact registration
+        run: sleep 10
 
       - name: Deploy to GitHub Pages
         id: deployment
