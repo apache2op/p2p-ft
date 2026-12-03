@@ -582,6 +582,44 @@ h2 {
   font-size: 0.76rem;
 }
 
+/* Desktop landing: keep the primary Send/Receive actions above the fold. */
+@media (min-width: 841px) {
+  .landing {
+    gap: 40px;
+    padding: 30px 0 28px;
+  }
+
+  .landing .kicker {
+    margin-bottom: 9px;
+  }
+
+  .landing h1 {
+    margin-bottom: 16px;
+    font-size: clamp(3.2rem, 5.4vw, 5.4rem);
+  }
+
+  .lede {
+    max-width: 560px;
+    margin-bottom: 20px;
+    font-size: 0.98rem;
+    line-height: 1.52;
+  }
+
+  .landing-actions {
+    max-width: 560px;
+    gap: 8px;
+  }
+
+  .choice {
+    padding: 14px 18px;
+  }
+
+  .landing-facts {
+    margin-top: 22px;
+    padding-top: 16px;
+  }
+}
+
 /* ---------- shared view ---------- */
 
 .view-head {
