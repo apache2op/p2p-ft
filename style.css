@@ -336,6 +336,11 @@ h2 {
   max-width: 500px;
 }
 
+.landing-arrow {
+  display: none;
+  color: var(--accent);
+}
+
 .choice {
   display: flex;
   align-items: center;
@@ -373,6 +378,8 @@ h2 {
   color: var(--faint);
   font-family: var(--font-mono);
   font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.1em;
 }
 
 .choice-primary .choice-index {
@@ -387,17 +394,8 @@ h2 {
 
 .choice-copy strong {
   font-size: 1rem;
-  font-weight: 700;
-}
-
-.choice-copy small {
-  color: var(--muted);
-  font-size: 0.8rem;
-}
-
-.choice-primary .choice-copy small {
-  color: inherit;
-  opacity: 0.72;
+  font-weight: 500;
+  letter-spacing: 0.06em;
 }
 
 .choice-arrow {
@@ -586,7 +584,7 @@ h2 {
 @media (min-width: 841px) {
   .landing {
     gap: 40px;
-    padding: 30px 0 28px;
+    padding: 30px 0 10px;
   }
 
   .landing .kicker {
@@ -600,7 +598,7 @@ h2 {
 
   .lede {
     max-width: 560px;
-    margin-bottom: 20px;
+    margin-bottom: 34px;
     font-size: 0.98rem;
     line-height: 1.52;
   }
@@ -617,6 +615,50 @@ h2 {
   .landing-facts {
     margin-top: 22px;
     padding-top: 16px;
+  }
+
+  body .footer {
+    margin-top: 16px;
+  }
+}
+
+/* Side-by-side primary actions on desktop and wide one-column layouts. */
+@media (min-width: 700px) and (hover: hover) and (pointer: fine) {
+  .landing .lede {
+    margin-bottom: 34px;
+  }
+
+  .landing-actions {
+    grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1fr);
+    align-items: stretch;
+    gap: 8px;
+    max-width: 100%;
+  }
+
+  .landing-actions .choice {
+    height: 100%;
+    gap: 9px;
+    padding: 13px 12px;
+  }
+
+  .landing-actions .choice-index {
+    font-size: 0.68rem;
+  }
+
+  .landing-actions .choice-arrow {
+    display: none;
+  }
+
+  .landing-arrow {
+    display: grid;
+    place-items: center;
+    align-self: stretch;
+  }
+
+  .landing-arrow svg {
+    width: 20px;
+    height: auto;
+    filter: drop-shadow(0 0 7px rgba(200, 244, 90, 0.36));
   }
 }
 
